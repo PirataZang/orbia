@@ -47,17 +47,18 @@
           <div class="box">
             <div class="attachments" id="attachments"></div>
             <div class="row">
-              <button type="button" class="icon-btn big" id="attach" aria-label="Anexar imagem" title="Anexar imagem"></button>
+              <button type="button" class="icon-btn big" id="attach" aria-label="Anexar arquivos" title="Anexar arquivos"></button>
               <button type="button" class="icon-btn big" id="cmds" aria-label="Comandos" title="Comandos" aria-haspopup="dialog" aria-expanded="false" hidden></button>
+              <button type="button" class="mode-chip" id="mode" hidden></button>
               <textarea id="input" rows="1" placeholder="Escreva sua mensagem…" aria-label="Mensagem" role="combobox" aria-autocomplete="list" aria-controls="slash" aria-expanded="false"></textarea>
               <button type="submit" class="send" id="send" aria-label="Enviar"></button>
             </div>
           </div>
           <p class="kbd-hint" id="kbd-hint"></p>
-          <input type="file" id="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+          <input type="file" id="file" multiple hidden />
         </form>
 
-        <div class="drop" id="drop" hidden><div>Solte a imagem para anexar</div></div>
+        <div class="drop" id="drop" hidden><div>Solte para anexar</div></div>
       </main>
     </div>
 

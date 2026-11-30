@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/licen%C3%A7a-MIT-2b2738?style=flat-square" alt="Licença MIT"></a>
 </p>
 
-Quem tem Ollama, Claude Code, Gemini CLI ou Codex instalado conversa com eles pelo terminal: texto cru, `**` e `#` aparecendo na tela, nada de imagem. O Orbia é um app de desktop que acha essas ferramentas sozinho e abre a conversa numa tela de chat, com Markdown formatado, blocos de código com botão de copiar e imagens anexadas.
+Quem tem Ollama, Claude Code, Gemini CLI ou Codex instalado conversa com eles pelo terminal: texto cru, `**` e `#` aparecendo na tela, nada de imagem. O Orbia é um app de desktop que acha essas ferramentas sozinho e abre a conversa numa tela de chat, com Markdown formatado, blocos de código com botão de copiar, imagens e arquivos anexados (PDF, Word, Excel…).
 
 Ele não pede chave de API, não pede conta e não se conecta a nenhum serviço por conta própria. Por baixo, roda os mesmos comandos que você rodaria no terminal.
 
@@ -30,7 +30,7 @@ Ao abrir, e toda vez que você clica no botão de procurar de novo, o Orbia proc
 | **Gemini CLI** | o comando `gemini`, já logado | Gemini | sim |
 | **Codex** | o comando `codex`, já logado | Codex | sim |
 
-Se o Ollama estiver instalado mas parado, o Orbia inicia o `ollama serve` em segundo plano. Com o Claude, digitar `/` abre a lista das suas skills e comandos, com a descrição de cada um, igual no terminal. Os CLIs instalados pelo npm, pelo nvm ou pelo bun aparecem mesmo quando o app é aberto pelo menu, que não lê o PATH do seu `.bashrc`.
+Se o Ollama estiver instalado mas parado, o Orbia inicia o `ollama serve` em segundo plano. Com o Claude, digitar `/` abre a lista das suas skills e comandos, com a descrição de cada um, igual no terminal. Quando o Claude faz uma pergunta no meio da resposta, as opções aparecem num cartão para clicar. Os CLIs instalados pelo npm, pelo nvm ou pelo bun aparecem mesmo quando o app é aberto pelo menu, que não lê o PATH do seu `.bashrc`.
 
 <table>
   <tr>
@@ -42,6 +42,10 @@ Se o Ollama estiver instalado mas parado, o Orbia inicia o `ollama serve` em seg
     <td align="center"><sub>Nenhuma IA ainda: os comandos já vêm prontos para copiar</sub></td>
   </tr>
 </table>
+
+## Arquivos
+
+O clipe, o arrastar e o colar aceitam imagens e arquivos de até 25 MB. De PDF, Word, PowerPoint, Excel, LibreOffice, texto e código, o Orbia extrai o texto e manda junto da mensagem, com as abas da planilha separadas. Assim qualquer IA lê o conteúdo, inclusive o Ollama. Nas IAs de terminal o original também fica na pasta da conversa, e o Claude pode abrir o PDF inteiro, com as imagens. Textos muito longos são cortados, com aviso.
 
 ## Quatro temas
 
@@ -58,6 +62,16 @@ A engrenagem abre as configurações da IA da conversa atual; ao trocar de IA na
 - **Claude:** modelo e esforço padrão (de low a max), uma instrução extra só para as conversas no Orbia, suas skills (criar, editar, apagar), plugins (instalar, ativar e desativar), MCPs (ver o status, adicionar e remover) e as regras do `~/.claude/CLAUDE.md`. As mudanças valem também no terminal. Antes de salvar um arquivo, o Orbia guarda uma cópia `.bak`.
 - **Ollama:** detalhes de cada modelo, pensar antes de responder (`think` ligado ou desligado; níveis no gpt-oss), instrução de sistema, temperatura, tamanho do contexto e opções avançadas (tamanho máximo da resposta, tempo na memória, semente, top-k, top-p, min-p, penalidade de repetição, resposta em JSON). Ficam guardados no Orbia. Com o pensar ligado, o raciocínio do modelo aparece recolhido acima da resposta.
 - **Codex:** esforço padrão.
+- **Conta (todas):** se a IA está com login e com qual conta. Entrar e sair do Claude, do Codex e do Ollama (para os modelos na nuvem) usa os comandos oficiais de cada um, sem abrir o terminal. O Gemini só faz login dentro dele, então a aba mostra o comando.
+
+Com o Claude, o botão de modo ao lado do ⌘ escolhe quanto ele pode fazer sem perguntar. Shift+Tab também troca, como no terminal:
+
+| Modo | Cor | O que faz |
+|---|---|---|
+| Executar | azul | Cria e edita arquivos na pasta da conversa. É o padrão. |
+| Planejar | amarelo | Só lê e monta um plano. O plano aparece num cartão com "Executar o plano" e "Continuar planejando". |
+| Auto | ciano | Um verificador do Claude aprova sozinho as ações seguras. |
+| Pass | vermelho | Faz tudo sem pedir permissão, inclusive rodar comandos no seu PC. Pede confirmação antes de ligar. |
 
 Durante a conversa, o botão ⌘ ao lado do clipe troca o modelo e o esforço daquela conversa e roda comandos como `/compact` e `/context` com um clique. Com o Claude, o rodapé da barra lateral mostra quanto do plano já foi usado na sessão e na semana, e quanto falta para zerar.
 
@@ -74,9 +88,9 @@ Não tem instalador e não precisa de terminal.
 ## Seus arquivos e seus dados
 
 - Cada conversa é um arquivo JSON na pasta de dados do app: `~/.local/share/app.orbia.desktop` no Linux, `%APPDATA%\app.orbia.desktop` no Windows. Ela só some quando você apaga.
-- Os CLIs rodam numa pasta vazia, uma por conversa, dentro da pasta de dados. Nunca na sua pasta pessoal. As imagens anexadas são copiadas para lá.
-- O Codex roda em sandbox somente leitura. O Claude Code e o Gemini rodam no modo padrão, que recusa sozinho as ações que pediriam aprovação.
-- O Orbia não muda a configuração de nenhuma ferramenta.
+- Os CLIs rodam numa pasta vazia, uma por conversa, dentro da pasta de dados. Nunca na sua pasta pessoal. As imagens e os arquivos anexados são copiados para lá.
+- O Codex roda em sandbox somente leitura. O Gemini roda no modo padrão, que recusa as ações que pediriam aprovação. O Claude roda no modo escolhido (Executar, se você não mudar). Fora do Pass, o que pediria aprovação é recusado, e o Orbia só repassa as perguntas e o plano feitos a você.
+- O Orbia só mexe na configuração das ferramentas quando você pede, pela tela de configurações (skills, plugins, MCPs, regras, login). Antes de salvar um arquivo, guarda uma cópia `.bak`.
 - Com o Ollama, tudo fica no seu computador. Com Claude Code, Gemini CLI e Codex, a mensagem vai para a conta que você já usa no terminal, como iria se você digitasse lá.
 
 ## Como é feito
@@ -94,6 +108,9 @@ Toda resposta passa pelo DOMPurify antes de virar HTML, e a CSP do app bloqueia 
 src/                 tela (main.ts, style.css)
 src-tauri/src/
   tools.rs           varredura, execução dos CLIs e do Ollama, leitura do stream
+  files.rs           arquivos anexados e extração de texto (PDF, Office, planilhas)
+  auth.rs            aba Conta: status, login e logout
+  settings.rs        skills, plugins, MCPs e regras do Claude Code
   lib.rs             comandos expostos à tela e conversas salvas em disco
 .github/workflows/   build do AppImage e do .exe
 docs/assets/         imagens deste README

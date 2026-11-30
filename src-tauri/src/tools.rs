@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use crate::files::{self, FileRef};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -70,6 +71,45 @@ pub struct AiOptions {
     /// Pede a resposta em JSON (`format: "json"`).
     #[serde(default)]
     pub json: bool,
+    /// Claude: modo de permissão padrão para novas conversas (ver `MODES`).
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+/// Modos de permissão do Claude Code que o Orbia oferece (`--permission-mode`).
+pub const MODES: [&str; 4] = ["plan", "auto", "bypassPermissions", "acceptEdits"];
+
+/// Esforço configurado na própria ferramenta: o geral e o de cada modelo.
+#[derive(Serialize, Default, Debug, PartialEq)]
+pub struct ToolEffort {
+    pub level: Option<String>,
+    pub models: std::collections::HashMap<String, String>,
+}
+
+pub fn tool_effort(kind: &str, home: &Path) -> ToolEffort {
+    match kind {
+        "claude" => {
+            let v: Value = std::fs::read_to_string(home.join(".claude").join("settings.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let models = v["modelSettings"]
+                .as_object()
+                .map(|o| o.iter().filter_map(|(k, m)| Some((k.clone(), m["effortLevel"].as_str()?.to_string()))).collect())
+                .unwrap_or_default();
+            ToolEffort { level: v["effortLevel"].as_str().map(String::from), models }
+        }
+        "codex" => {
+            let level = std::fs::read_to_string(home.join(".codex").join("config.toml")).ok().and_then(|t| {
+                t.lines().take_while(|l| !l.trim_start().starts_with('[')).find_map(|l| {
+                    let (k, v) = l.split_once('=')?;
+                    (k.trim() == "model_reasoning_effort").then(|| v.trim().trim_matches('"').to_string())
+                })
+            });
+            ToolEffort { level, ..Default::default() }
+        }
+        _ => ToolEffort::default(),
+    }
 }
 
 impl AiOptions {
@@ -91,6 +131,7 @@ impl AiOptions {
         self.min_p = self.min_p.map(|v| v.clamp(0.0, 1.0));
         self.repeat_penalty = self.repeat_penalty.map(|v| v.clamp(0.0, 3.0));
         self.keep_alive = self.keep_alive.filter(|k| ["0", "5m", "30m", "1h", "-1"].contains(&k.as_str()));
+        self.mode = self.mode.filter(|m| MODES.contains(&m.as_str()));
         Ok(self)
     }
 }
@@ -111,6 +152,21 @@ pub struct Msg {
     pub error: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub thinking: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileRef>,
+    /// Perguntas que o Claude fez no meio da resposta (AskUserQuestion) e o que o usuário escolheu.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<Ask>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Ask {
+    /// Posição na resposta (em unidades UTF-16, como `length` no JavaScript) onde a pergunta apareceu.
+    pub at: usize,
+    pub request: String,
+    pub input: Value,
+    /// Pergunta → resposta. `None` enquanto espera; `{}` quando o usuário pulou.
+    pub answers: Option<Value>,
 }
 
 /// Processo em andamento; `stop()` o interrompe.
@@ -118,6 +174,9 @@ pub struct Msg {
 pub struct Running {
     pub stop: AtomicBool,
     pub child: Mutex<Option<Child>>,
+    /// Entrada do Claude, aberta enquanto ele pode fazer perguntas.
+    pub stdin: Mutex<Option<ChildStdin>>,
+    pub asks: Mutex<Vec<Ask>>,
 }
 
 impl Running {
@@ -127,6 +186,18 @@ impl Running {
             let _ = c.kill();
         }
     }
+
+    /// Manda uma linha JSON ao Claude (resposta a um pedido de permissão).
+    pub fn reply(&self, v: &Value) -> Result<(), String> {
+        let mut g = self.stdin.lock().unwrap();
+        let w = g.as_mut().ok_or("A IA já terminou de responder.")?;
+        writeln!(w, "{v}").and_then(|_| w.flush()).map_err(|e| e.to_string())
+    }
+}
+
+/// Resposta a um `can_use_tool` do Claude.
+pub fn permission(request: &str, response: Value) -> Value {
+    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": request, "response": response } })
 }
 
 pub enum Out {
@@ -135,6 +206,12 @@ pub enum Out {
     Thinking(String),
     Session(String),
     Error(String),
+    /// O Claude quer perguntar algo ao usuário (AskUserQuestion).
+    Ask { request: String, input: Value },
+    /// Linha a devolver ao Claude na hora (recusa de permissão).
+    Reply(Value),
+    /// O Claude terminou o turno: fecha a entrada para ele sair.
+    End,
 }
 
 // ---------- localizar binários ----------
@@ -529,27 +606,40 @@ pub fn run(
     ai: &Ai,
     workdir: &Path,
     history: &[Msg],
-    text: &str,
-    images: &[String],
+    turn: &Msg,
     session: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
+    mode: Option<&str>,
     opts: &AiOptions,
     running: &Running,
     out: &mut dyn FnMut(Out),
 ) {
     let effort = effort.filter(|e| effort_levels(ai).contains(e));
     if ai.kind == "ollama" {
-        return ollama(ai, workdir, history, text, images, effort, opts, running, out);
+        return ollama(ai, workdir, history, turn, effort, opts, running, out);
     }
     let Some(bin) = find(&ai.kind) else {
         return out(Out::Error(format!("Não achei o comando `{}` neste PC. Clique em procurar de novo.", ai.kind)));
     };
     let mut cmd = command(&bin);
+    let (text, images) = (turn.text.as_str(), &turn.images);
     let mut prompt = text.to_string();
     match ai.kind.as_str() {
         "claude" => {
-            cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+            // Entrada em stream-json + permissões por stdio: o Orbia recebe as perguntas (AskUserQuestion).
+            cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+            cmd.args(["--permission-prompt-tool", "stdio"]);
+            match mode.filter(|m| MODES.contains(m)) {
+                // A flag documentada; o `--permission-mode bypassPermissions` pode exigir confirmação no terminal.
+                Some("bypassPermissions") => {
+                    cmd.arg("--dangerously-skip-permissions");
+                }
+                Some(m) => {
+                    cmd.args(["--permission-mode", m]);
+                }
+                None => {}
+            }
             if let Some(s) = session {
                 cmd.args(["--resume", s]);
             }
@@ -590,6 +680,10 @@ pub fn run(
         }
         _ => return out(Out::Error("IA desconhecida.".into())),
     }
+    prompt.push_str(&files::prompt(workdir, &turn.files, true));
+    if ai.kind == "claude" {
+        prompt = json!({ "type": "user", "message": { "role": "user", "content": prompt }, "parent_tool_use_id": null, "session_id": "" }).to_string() + "\n";
+    }
     cmd.current_dir(workdir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -602,9 +696,15 @@ pub fn run(
     if running.stop.load(Ordering::SeqCst) {
         running.stop();
     }
-    std::thread::spawn(move || {
-        let _ = stdin.write_all(prompt.as_bytes());
-    });
+    if ai.kind == "claude" {
+        // O Claude lê a entrada o tempo todo; ela fica aberta para as respostas às perguntas.
+        let _ = stdin.write_all(prompt.as_bytes()).and_then(|_| stdin.flush());
+        *running.stdin.lock().unwrap() = Some(stdin);
+    } else {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(prompt.as_bytes());
+        });
+    }
     let err_thread = std::thread::spawn(move || {
         let mut s = String::new();
         let _ = stderr.read_to_string(&mut s);
@@ -619,11 +719,20 @@ pub fn run(
             match &o {
                 Out::Text(t) if !t.is_empty() => got_text = true,
                 Out::Error(_) => failed = true,
+                Out::Reply(v) => {
+                    let _ = running.reply(v);
+                    continue;
+                }
+                Out::End => {
+                    running.stdin.lock().unwrap().take();
+                    continue;
+                }
                 _ => {}
             }
             out(o);
         }
     }
+    running.stdin.lock().unwrap().take();
     let status = running.child.lock().unwrap().take().and_then(|mut c| c.wait().ok());
     let stderr = err_thread.join().unwrap_or_default();
     if running.stop.load(Ordering::SeqCst) {
@@ -694,6 +803,23 @@ fn parse_line(kind: &str, line: &str, has_text: bool) -> Vec<Out> {
                 } else if !has_text {
                     out.extend(s("/result").map(Out::Text));
                 }
+                out.push(Out::End);
+            }
+            Some("control_request") => {
+                let id = s("/request_id").unwrap_or_default();
+                let tool = s("/request/tool_name").unwrap_or_default();
+                out.push(match s("/request/subtype").as_deref() {
+                    // Perguntas e o plano pronto (modo Planejar) vão para a tela.
+                    Some("can_use_tool") if tool == "AskUserQuestion" || tool == "ExitPlanMode" => {
+                        Out::Ask { request: id, input: v["request"]["input"].clone() }
+                    }
+                    // Igual ao modo padrão do `claude -p`: o que pediria aprovação é recusado.
+                    Some("can_use_tool") => Out::Reply(permission(&id, json!({
+                        "behavior": "deny",
+                        "message": format!("O Orbia não aprova ações que pedem permissão ({tool}). Siga sem essa ferramenta ou explique ao usuário como fazer."),
+                    }))),
+                    _ => Out::Reply(json!({ "type": "control_response", "response": { "subtype": "error", "request_id": id, "error": "O Orbia não atende este pedido." } })),
+                });
             }
             _ => {}
         },
@@ -729,8 +855,7 @@ fn ollama(
     ai: &Ai,
     workdir: &Path,
     history: &[Msg],
-    text: &str,
-    images: &[String],
+    turn: &Msg,
     effort: Option<&str>,
     opts: &AiOptions,
     running: &Running,
@@ -750,8 +875,8 @@ fn ollama(
     messages.extend(history
         .iter()
         .filter(|m| !m.error)
-        .map(|m| json!({ "role": m.role, "content": m.text, "images": b64(&m.images) })));
-    messages.push(json!({ "role": "user", "content": text, "images": b64(images) }));
+        .chain([turn])
+        .map(|m| json!({ "role": m.role, "content": m.text.clone() + &files::prompt(workdir, &m.files, false), "images": b64(&m.images) })));
     let body = ollama_body(ai, messages, effort, opts).to_string();
     let resp = match ureq::post(&format!("{OLLAMA}/api/chat")).send_string(&body) {
         Ok(r) => r,
@@ -791,8 +916,25 @@ mod tests {
                 Out::Session(s) => format!("S:{s}"),
                 Out::Thinking(t) => format!("P:{t}"),
                 Out::Error(e) => format!("E:{e}"),
+                Out::Ask { request, input } => format!("A:{request}:{}", input["questions"][0]["question"].as_str().unwrap_or("")),
+                Out::Reply(v) => format!("R:{}", v["response"]["response"]["behavior"].as_str().or(v["response"]["subtype"].as_str()).unwrap_or("")),
+                Out::End => "END".into(),
             })
             .collect()
+    }
+
+    #[test]
+    fn tool_effort_files() {
+        let home = std::env::temp_dir().join(format!("orbia-eff-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(home.join(".claude/settings.json"), r#"{"modelSettings":{"claude-opus-5-5":{"effortLevel":"high"}}}"#).unwrap();
+        std::fs::write(home.join(".codex/config.toml"), "model = \"x\"\nmodel_reasoning_effort = \"medium\"\n[profiles.a]\nmodel_reasoning_effort = \"low\"\n").unwrap();
+        let c = tool_effort("claude", &home);
+        assert_eq!((c.level, c.models.get("claude-opus-5-5").map(String::as_str)), (None, Some("high")));
+        assert_eq!(tool_effort("codex", &home).level.as_deref(), Some("medium"));
+        assert_eq!(tool_effort("ollama", &home), ToolEffort::default());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -802,8 +944,16 @@ mod tests {
             texts(parse_line("claude", r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"oi"}}}"#, false)),
             ["T:oi"]
         );
-        assert_eq!(texts(parse_line("claude", r#"{"type":"result","is_error":false,"result":"oi"}"#, true)), Vec::<String>::new());
-        assert_eq!(texts(parse_line("claude", r#"{"type":"result","is_error":true,"result":"Not logged in"}"#, false)), ["E:Not logged in"]);
+        assert_eq!(texts(parse_line("claude", r#"{"type":"result","is_error":false,"result":"oi"}"#, true)), ["END"]);
+        assert_eq!(texts(parse_line("claude", r#"{"type":"result","is_error":true,"result":"Not logged in"}"#, false)), ["E:Not logged in", "END"]);
+        let ask = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Qual cor?","options":[]}]}}}"#;
+        assert_eq!(texts(parse_line("claude", ask, false)), ["A:r1:Qual cor?"]);
+        let plan = r#"{"type":"control_request","request_id":"r4","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"Plano"}}}"#;
+        assert_eq!(texts(parse_line("claude", plan, false)), ["A:r4:"]);
+        let bash = r#"{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}"#;
+        assert_eq!(texts(parse_line("claude", bash, false)), ["R:deny"]);
+        let other = r#"{"type":"control_request","request_id":"r3","request":{"subtype":"hook_callback"}}"#;
+        assert_eq!(texts(parse_line("claude", other, false)), ["R:error"]);
         assert_eq!(texts(parse_line("claude", r#"{"type":"assistant","message":{}}"#, false)), Vec::<String>::new());
         assert_eq!(
             texts(parse_line("claude", r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}}"#, false)),
@@ -878,6 +1028,44 @@ mod tests {
             println!("/{} — {}", c.name, c.description.chars().take(70).collect::<String>());
         }
         assert!(!cmds.is_empty());
+    }
+
+    /// Manual (gasta um pouco do plano): `cargo test claude_ask_real -- --ignored --nocapture`.
+    /// Pede ao Claude uma pergunta, responde a segunda opção e confere que ele continua com ela.
+    #[test]
+    #[ignore]
+    fn claude_ask_real() {
+        let dir = std::env::temp_dir().join(format!("orbia-ask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = files::save(&dir, "dados.txt", "A cor favorita da Ana é verde.".as_bytes()).unwrap();
+        let ai = Ai { id: "claude".into(), kind: "claude".into(), model: None, label: "Claude".into(), images: true, think: false };
+        let turn = Msg {
+            role: "user".into(),
+            text: "Use a ferramenta AskUserQuestion para me perguntar entre azul e vermelho. Depois responda só: <cor escolhida> + a cor favorita da Ana segundo o arquivo anexado.".into(),
+            files: vec![file],
+            ..Default::default()
+        };
+        let running = std::sync::Arc::new(Running::default());
+        let (mut text, mut asked) = (String::new(), false);
+        let r = running.clone();
+        run(&ai, &dir, &[], &turn, None, Some("haiku"), None, None, &AiOptions::default(), &running, &mut |o| match o {
+            Out::Text(t) => text.push_str(&t),
+            Out::Ask { request, input } => {
+                asked = true;
+                let q = input["questions"][0].clone();
+                let label = q["options"][1]["label"].as_str().unwrap().to_string();
+                println!("pergunta: {} → {label}", q["question"]);
+                let mut inp = input.clone();
+                inp["answers"] = json!({ q["question"].as_str().unwrap(): label });
+                r.reply(&permission(&request, json!({ "behavior": "allow", "updatedInput": inp }))).unwrap();
+            }
+            Out::Error(e) => panic!("{e}"),
+            _ => {}
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("resposta: {text}");
+        assert!(asked, "o Claude não perguntou");
+        assert!(text.to_lowercase().contains("verde"), "não leu o anexo");
     }
 
     /// Manual: copie uma imagem e rode `cargo test clipboard_real -- --ignored`.

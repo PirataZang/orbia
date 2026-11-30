@@ -33,6 +33,18 @@ Como escrever:
 
 ## [Unreleased]
 
+### Added
+
+- **Perguntas do Claude na conversa:** quando o Claude pergunta algo no meio da resposta, as opções aparecem num cartão para clicar, com campo para outra resposta e botão para pular. Com várias, elas aparecem uma por vez, em passos (1 de 4), e escolher a opção já leva à próxima. A pergunta e a resposta ficam salvas na conversa.
+- **Qualquer arquivo no clipe:** PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx, .xls), LibreOffice (.odt, .ods), texto, código e outros arquivos, também arrastando para a janela. O Orbia extrai o texto e manda junto da mensagem, então até o Ollama lê o conteúdo. Nas IAs de terminal o arquivo original também fica na pasta da conversa. Limite de 25 MB por arquivo.
+- **Modos do Claude:** Executar (azul), Planejar (amarelo), Auto (ciano) e Pass (vermelho), no botão ao lado do ⌘, no painel ⌘ e com Shift+Tab, como no terminal. A caixa de mensagem fica com a cor do modo. No Planejar, o plano aparece num cartão para executar ou pedir ajuste; ao executar, o Claude passa para o Executar. O Pass pede confirmação antes de ligar. As configurações do Claude têm o modo padrão das conversas novas.
+- **Aba Conta nas configurações:** mostra se o Claude, o Codex, o Gemini e o Ollama estão com login e com qual conta, e faz o login e o logout do Claude (assinatura ou Console), do Codex e do Ollama sem abrir o terminal. Quando a página de login mostra um código, dá para colar no Orbia.
+
+### Fixed
+
+- **Conversa salva durante a resposta:** a sessão do Claude, o texto que já chegou e as perguntas com as respostas são gravados no meio do turno. Se o app fechar enquanto o Claude espera uma resposta, a conversa continua de onde parou, e o Claude lembra do que foi perguntado e respondido. Voltar a uma conversa que ainda está respondendo mostra a resposta ao vivo.
+- **Esforço padrão:** com o esforço em "padrão", o seletor mostra o nível configurado no Claude Code (ou no Codex) em vez de deixar tudo desmarcado.
+
 ## [1.1.0] - 2026-11-25
 
 ### Added

@@ -9,8 +9,33 @@ import DOMPurify from "dompurify";
 import hljs from "highlight.js/lib/common";
 
 type Ai = { id: string; kind: string; model: string | null; label: string; images: boolean; think?: boolean };
-type Msg = { role: "user" | "assistant"; text: string; images: string[]; error?: boolean; streaming?: boolean; thinking?: string; showThinking?: boolean };
-type Conv = { id: string | null; ai: Ai; messages: Msg[]; busy?: boolean; model?: string | null; effort?: string | null };
+type FileRef = { name: string; size: number; kind: string };
+type AskQ = { question: string; header?: string; multiSelect?: boolean; options: { label: string; description?: string }[] };
+/// Pergunta do Claude (AskUserQuestion). `sel`/`other` só existem na tela, enquanto o usuário escolhe.
+type Ask = {
+  at: number;
+  request: string;
+  input: { questions?: AskQ[]; plan?: string };
+  answers: Record<string, string> | null;
+  sel?: Record<number, string[]>;
+  other?: Record<number, string>;
+  step?: number;
+  focus?: boolean;
+  err?: string;
+};
+type Msg = {
+  role: "user" | "assistant";
+  text: string;
+  images: string[];
+  files?: FileRef[];
+  asks?: Ask[];
+  error?: boolean;
+  streaming?: boolean;
+  thinking?: string;
+  showThinking?: boolean;
+};
+type Account = { logged_in: boolean; facts: [string, string][]; can_login: boolean; note: string };
+type Conv = { id: string | null; ai: Ai; messages: Msg[]; busy?: boolean; model?: string | null; effort?: string | null; mode?: string | null };
 type Summary = { id: string; title: string; ai: string; kind: string; updated: number };
 type SlashCmd = { name: string; description: string; skill: boolean };
 type AiOptions = {
@@ -27,6 +52,7 @@ type AiOptions = {
   repeat_penalty: number | null;
   keep_alive: string | null;
   json: boolean;
+  mode: string | null;
 };
 type Usage = { label: string; percent: number; resets: string };
 type ClaudeInfo = {
@@ -38,7 +64,12 @@ type ClaudeInfo = {
   usage: Usage[];
 };
 type OllamaInfo = { family: string; parameters: string; quantization: string; context: number | null; capabilities: string[]; size: number | null };
-type Ev = { type: "delta"; text: string } | { type: "thinking"; text: string } | { type: "error"; text: string } | { type: "done" };
+type Ev =
+  | { type: "delta"; text: string }
+  | { type: "thinking"; text: string }
+  | { type: "error"; text: string }
+  | { type: "ask"; request: string; input: Ask["input"]; at: number }
+  | { type: "done" };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -60,6 +91,9 @@ const icon = {
   gear: svg('<path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>', 18),
   back: svg('<path d="M15 18l-6-6 6-6"/>', 18),
   command: svg('<path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/>', 19),
+  file: svg('<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>', 18),
+  ask: svg('<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .8-1 1.5v.2M12 17v.01"/>', 16),
+  link: svg('<path d="M14 4h6v6M20 4l-9 9M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>', 14),
 };
 // Marca de cada IA no histórico.
 const kindIcon: Record<string, string> = {
@@ -91,11 +125,32 @@ const EFFORT: Record<string, [string, string]> = {
   on: ["ligado", "Pensa antes de responder. Mais lento, respostas mais cuidadosas."],
 };
 
-/// Trilho "Mais rápido → Mais inteligente" com os níveis da IA. `null` = padrão da ferramenta.
-function effortPicker(a: Ai, value: string | null | undefined): string {
+// Modos de permissão do Claude Code (`--permission-mode`), na ordem em que o Shift+Tab passa.
+const MODES: { id: string; name: string; desc: string }[] = [
+  { id: "acceptEdits", name: "Executar", desc: "Cria e edita arquivos na pasta da conversa. Comandos que pedem permissão são recusados." },
+  { id: "plan", name: "Planejar", desc: "Só lê e monta um plano. Nada muda até você aprovar." },
+  { id: "auto", name: "Auto", desc: "Um verificador do Claude aprova sozinho as ações seguras e recusa as arriscadas." },
+  { id: "bypassPermissions", name: "Pass", desc: "Faz tudo sem pedir permissão, inclusive rodar comandos no seu PC." },
+];
+const modeOf = (c: Conv | null) => MODES.find((m) => m.id === c?.mode) ?? MODES[0];
+
+// Esforço configurado na própria ferramenta (settings.json do Claude, config.toml do Codex).
+type ToolEffort = { level: string | null; models: Record<string, string> };
+const toolEffort: Record<string, ToolEffort> = {};
+function toolDefault(a: Ai, model?: string | null): string | null {
+  const t = toolEffort[a.kind];
+  if (!t) return null;
+  const m = (a.kind === "claude" ? model ?? claudeModel : null) ?? "";
+  const key = m && Object.keys(t.models).find((k) => k === m || k.includes(m));
+  return (key ? t.models[key] : null) ?? t.level;
+}
+
+/// Trilho "Mais rápido → Mais inteligente" com os níveis da IA. `null` = padrão da ferramenta, que aparece marcado.
+function effortPicker(a: Ai, value: string | null | undefined, model?: string | null): string {
   const levels = effortLevels(a);
   if (!levels.length) return "";
   const v = value ?? null;
+  const def = v ? null : toolDefault(a, model);
   if (levels.join() === "off,on") {
     const on = v !== "off";
     return `<div class="think-row"><button type="button" class="switch" role="switch" data-think="${on ? "off" : "on"}" aria-checked="${on}" aria-label="Pensar antes de responder"><i></i></button>
@@ -108,9 +163,15 @@ function effortPicker(a: Ai, value: string | null | undefined): string {
   return `<div class="effort" role="radiogroup" aria-label="Esforço">
     <div class="effort-ends"><span>Mais rápido</span><span>Mais inteligente</span></div>
     <div class="effort-track" style="--n:${levels.length}">${levels
-      .map((l) => `<button type="button" role="radio" data-effort="${l}" aria-checked="${l === v}"><i></i><span>${EFFORT[l][0]}</span></button>`)
+      .map((l) => `<button type="button" role="radio" data-effort="${l}" aria-checked="${l === (v ?? def)}"${l === def ? ' class="is-default"' : ""}><i></i><span>${EFFORT[l][0]}</span></button>`)
       .join("")}</div>
-    <p class="effort-note">${v ? `${esc(EFFORT[v][1])} <button type="button" class="link" data-effort="">Usar o padrão</button>` : "Padrão: a própria ferramenta decide."}</p></div>`;
+    <p class="effort-note">${
+      v
+        ? `${esc(EFFORT[v][1])} <button type="button" class="link" data-effort="">Usar o padrão</button>`
+        : def && EFFORT[def]
+          ? `Padrão do seu ${esc(KIND[a.kind])}: <strong>${esc(EFFORT[def][0])}</strong>. ${esc(EFFORT[def][1])}`
+          : `Padrão: o ${esc(KIND[a.kind] ?? "app")} decide.`
+    }</p></div>`;
 }
 
 function effortLabel(a: Ai, e: string): string {
@@ -137,7 +198,8 @@ let scanning = true;
 let ollamaInstalled = false;
 let summaries: Summary[] = [];
 let current: Conv | null = null;
-let pending: { data: string }[] = [];
+// Anexos ainda não enviados. `image`: vai como imagem (a IA enxerga); o resto vira arquivo.
+let pending: { data: string; name: string; size: number; image: boolean }[] = [];
 let slashCmds: SlashCmd[] | null = null; // comandos e skills do Claude Code; null enquanto carrega
 let claudeModel: string | null = null;
 let claudeInfo: ClaudeInfo | null = null;
@@ -167,6 +229,8 @@ const els = {
   slash: $("slash"),
   panel: $("panel"),
   cmds: $<HTMLButtonElement>("cmds"),
+  mode: $<HTMLButtonElement>("mode"),
+  box: document.querySelector<HTMLElement>(".composer .box")!,
   confirm: $<HTMLDialogElement>("confirm"),
   newBtn: $<HTMLButtonElement>("new"),
 };
@@ -389,6 +453,12 @@ function msgEl(m: Msg): HTMLElement {
     m.images.forEach((src, i) => g.append(imageButton(src, "Imagem anexada", () => openViewer(m.images, i))));
     el.append(g);
   }
+  if (m.files?.length) {
+    const g = document.createElement("div");
+    g.className = "files";
+    m.files.forEach((f) => g.append(fileChip(f.name, f.size)));
+    el.append(g);
+  }
   const body = document.createElement("div");
   body.className = "body";
   fillBody(body, m);
@@ -413,13 +483,197 @@ function fillBody(body: HTMLElement, m: Msg) {
       details.ontoggle = () => (m.showThinking = details.open);
     }
     const answer = body.querySelector<HTMLElement>(".answer")!;
-    answer.innerHTML = md(m.text);
+    // As perguntas do Claude entram no ponto da resposta em que apareceram.
+    let pos = 0;
+    for (const a of m.asks ?? []) {
+      answer.insertAdjacentHTML("beforeend", md(m.text.slice(pos, a.at)));
+      answer.append(askCard(a, m, () => fillBody(body, m)));
+      pos = a.at;
+    }
+    answer.insertAdjacentHTML("beforeend", md(m.text.slice(pos)));
     decorateCode(answer);
-    if (m.streaming && !(thinkingNow && m.thinking)) {
+    const waiting = m.asks?.some((a) => !a.answers);
+    if (m.streaming && !waiting && !(thinkingNow && m.thinking)) {
       const tail = m.text ? `<span class="caret"></span>` : `<span class="thinking"><i></i><i></i><i></i></span>`;
       (answer.lastElementChild && answer.lastElementChild.tagName === "P" ? answer.lastElementChild : answer).insertAdjacentHTML("beforeend", tail);
     }
   }
+}
+
+const fmtSize = (n: number) =>
+  n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1).replace(".", ",")} MB`;
+
+function fileChip(name: string, size: number): HTMLElement {
+  const d = document.createElement("div");
+  d.className = "file-chip";
+  const ext = name.includes(".") ? name.split(".").pop()!.slice(0, 5) : "";
+  d.innerHTML = `<span class="file-ico">${icon.file}${ext ? `<b>${esc(ext)}</b>` : ""}</span><span class="file-text"><span class="file-name"></span><span class="file-size">${fmtSize(size)}</span></span>`;
+  d.querySelector(".file-name")!.textContent = name;
+  d.title = name;
+  return d;
+}
+
+/// Cartão de uma pergunta do Claude: opções para escolher, resposta livre e pular.
+function askCard(a: Ask, m: Msg, repaint: () => void): HTMLElement {
+  const card = document.createElement("section");
+  card.className = "ask";
+  const qs = a.input?.questions ?? [];
+  if (a.input?.plan != null && (a.answers || !m.streaming)) {
+    card.classList.add("done", "plan");
+    const ok = a.answers?.aprovado === "sim";
+    card.innerHTML = `<details class="plan-done"><summary class="ask-head">${icon.ask}<span>${ok ? "Plano aprovado" : a.answers ? "Plano devolvido para ajuste" : "Plano sem resposta"}</span></summary><div class="plan-body"></div></details>${
+      a.answers?.ajuste ? `<div class="ask-done"><span>Ajuste pedido:</span><strong></strong></div>` : ""
+    }`;
+    const b = card.querySelector<HTMLElement>(".plan-body")!;
+    b.innerHTML = md(a.input.plan ?? "");
+    decorateCode(b);
+    const strong = card.querySelector(".ask-done strong");
+    if (strong) strong.textContent = a.answers!.ajuste;
+    return card;
+  }
+  if (a.answers || !m.streaming) {
+    card.classList.add("done");
+    const skipped = !a.answers || !Object.keys(a.answers).length;
+    card.innerHTML = `<div class="ask-head">${icon.ask}<span>${a.answers ? (skipped ? "Pergunta pulada" : "Sua resposta") : "Ficou sem resposta"}</span></div>${
+      skipped ? qs.map((q) => `<p class="ask-done-q">${esc(q.question)}</p>`).join("") : qs.map((q) => `<div class="ask-done"><span>${esc(q.question)}</span><strong>${esc(a.answers![q.question] ?? "—")}</strong></div>`).join("")
+    }`;
+    return card;
+  }
+  if (a.input?.plan != null) return planCard(card, a, repaint);
+  a.sel ??= {};
+  a.other ??= {};
+  a.step ??= 0;
+  const sel = a.sel, other = a.other;
+  // Uma pergunta por vez: com várias, o cartão vira passos (1 de N) e não ocupa a tela toda.
+  const step = Math.min(a.step, qs.length - 1);
+  const q = qs[step];
+  const last = step === qs.length - 1;
+  const answered = (qi: number) => !!(sel[qi]?.length || other[qi]?.trim());
+  const dots = qs.length > 1
+    ? `<span class="ask-steps" aria-label="Pergunta ${step + 1} de ${qs.length}">${qs
+        .map((_, i) => `<button type="button" class="ask-dot${i === step ? " on" : answered(i) ? " ok" : ""}" data-step="${i}" aria-label="Pergunta ${i + 1}"${i === step ? ' aria-current="step"' : ""}></button>`)
+        .join("")}<span class="faint">${step + 1} de ${qs.length}</span></span>`
+    : "";
+  card.innerHTML = `<div class="ask-head">${icon.ask}<span>${qs.length > 1 ? `O Claude tem ${qs.length} perguntas` : "O Claude tem uma pergunta"}</span>${dots}</div>
+    <fieldset class="ask-q"><legend>${q.header ? `<span class="ask-chip">${esc(q.header)}</span>` : ""}<span>${esc(q.question)}</span>${
+      q.multiSelect ? `<span class="faint">pode marcar mais de uma</span>` : ""
+    }</legend>
+    <div class="ask-opts" role="${q.multiSelect ? "group" : "radiogroup"}">${(q.options ?? [])
+      .map(
+        (o) => `<button type="button" class="ask-opt" role="${q.multiSelect ? "checkbox" : "radio"}" data-label="${esc(o.label)}" aria-checked="${!!sel[step]?.includes(o.label)}">
+        <span class="p-name">${esc(o.label)}</span>${o.description ? `<span class="p-desc">${esc(o.description)}</span>` : ""}</button>`,
+      )
+      .join("")}</div>
+    <input class="s-input ask-other" placeholder="Outra resposta…" aria-label="Outra resposta para: ${esc(q.question)}" /></fieldset>
+    <div class="s-row">${step > 0 ? `<button type="button" class="btn-sm ask-back">Voltar</button>` : ""}<button type="button" class="btn-sm primary ask-send">${last ? "Responder" : "Próxima"}</button><button type="button" class="btn-sm ask-skip">Pular</button><span class="s-status${a.err ? " err" : ""}"></span></div>`;
+  card.querySelector(".s-status")!.textContent = a.err ?? "";
+  const sendBtn = card.querySelector<HTMLButtonElement>(".ask-send")!;
+  const sync = () => {
+    card.querySelectorAll<HTMLButtonElement>(".ask-opt").forEach((b) => b.setAttribute("aria-checked", String(!!sel[step]?.includes(b.dataset.label!))));
+    sendBtn.disabled = last ? !qs.every((_, i) => answered(i)) : !answered(step);
+  };
+  const go = (i: number) => {
+    a.step = i;
+    a.focus = true;
+    repaint();
+  };
+  const reply = async (answers: Record<string, string> | null) => {
+    card.querySelectorAll("button, input").forEach((x) => ((x as HTMLButtonElement).disabled = true));
+    try {
+      await invoke("answer", { id: current?.id, request: a.request, answers });
+      a.answers = answers ?? {};
+      a.err = undefined;
+    } catch (e) {
+      a.err = String(e);
+    }
+    repaint();
+  };
+  const next = () => {
+    if (!last) return answered(step) && go(step + 1);
+    const missing = qs.findIndex((_, i) => !answered(i));
+    if (missing >= 0) return go(missing);
+    reply(Object.fromEntries(qs.map((x, qi) => [x.question, other[qi]?.trim() || sel[qi].join(", ")])));
+  };
+  card.querySelectorAll<HTMLButtonElement>(".ask-opt").forEach(
+    (b) =>
+      (b.onclick = () => {
+        const label = b.dataset.label!;
+        if (q.multiSelect) {
+          const cur = sel[step] ?? [];
+          sel[step] = cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label];
+          return sync();
+        }
+        sel[step] = [label];
+        other[step] = "";
+        input.value = "";
+        sync();
+        // Escolha única avança sozinha; na última pergunta (ou se for a única) já responde.
+        setTimeout(next, qs.length > 1 ? 160 : 0);
+      }),
+  );
+  const input = card.querySelector<HTMLInputElement>(".ask-other")!;
+  input.value = other[step] ?? "";
+  input.oninput = () => {
+    other[step] = input.value;
+    if (input.value.trim() && !q.multiSelect) sel[step] = [];
+    sync();
+  };
+  input.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      next();
+    }
+  };
+  card.querySelectorAll<HTMLButtonElement>(".ask-dot").forEach((d) => (d.onclick = () => go(+d.dataset.step!)));
+  card.querySelector<HTMLButtonElement>(".ask-back")?.addEventListener("click", () => go(step - 1));
+  sendBtn.onclick = next;
+  card.querySelector<HTMLButtonElement>(".ask-skip")!.onclick = () => reply(null);
+  sync();
+  if (a.focus) {
+    a.focus = false;
+    requestAnimationFrame(() => card.querySelector<HTMLElement>('.ask-opt[aria-checked="true"], .ask-opt')?.focus({ preventScroll: true }));
+  }
+  return card;
+}
+
+/// Plano pronto no modo Planejar: executar (o Claude passa para o modo Executar) ou pedir ajuste.
+function planCard(card: HTMLElement, a: Ask, repaint: () => void): HTMLElement {
+  card.classList.add("plan");
+  card.innerHTML = `<div class="ask-head">${icon.ask}<span>Plano pronto para revisar</span></div><div class="plan-body"></div>
+    <input class="s-input ask-other" placeholder="O que mudar no plano… (opcional)" aria-label="O que mudar no plano" />
+    <div class="s-row"><button type="button" class="btn-sm primary plan-go">Executar o plano</button><button type="button" class="btn-sm plan-tweak">Continuar planejando</button><span class="s-status${a.err ? " err" : ""}"></span></div>`;
+  const body = card.querySelector<HTMLElement>(".plan-body")!;
+  body.innerHTML = md(a.input.plan ?? "");
+  decorateCode(body);
+  card.querySelector(".s-status")!.textContent = a.err ?? "";
+  const input = card.querySelector<HTMLInputElement>(".ask-other")!;
+  input.value = a.other?.[0] ?? "";
+  input.oninput = () => ((a.other ??= {})[0] = input.value);
+  const reply = async (answers: Record<string, string>) => {
+    card.querySelectorAll("button, input").forEach((x) => ((x as HTMLButtonElement).disabled = true));
+    try {
+      await invoke("answer", { id: current?.id, request: a.request, answers });
+      a.answers = answers;
+      a.err = undefined;
+      // Aprovado, o Claude segue no modo Executar; a conversa acompanha.
+      if (answers.aprovado === "sim" && current) {
+        current.mode = "acceptEdits";
+        updateComposer();
+      }
+    } catch (e) {
+      a.err = String(e);
+    }
+    repaint();
+  };
+  card.querySelector<HTMLButtonElement>(".plan-go")!.onclick = () => reply({ aprovado: "sim" });
+  card.querySelector<HTMLButtonElement>(".plan-tweak")!.onclick = () => reply({ aprovado: "não", ajuste: input.value.trim() });
+  input.onkeydown = (e) => {
+    if (e.key === "Enter" && input.value.trim()) {
+      e.preventDefault();
+      reply({ aprovado: "não", ajuste: input.value.trim() });
+    }
+  };
+  return card;
 }
 
 function renderThread() {
@@ -440,7 +694,7 @@ function renderThread() {
     const hello = document.createElement("div");
     hello.className = "hello";
     hello.innerHTML = `${logo("hero")}<h1>${esc(current.ai.label)}</h1><p>${esc(KIND[current.ai.kind])}. ${
-      current.ai.images ? "Escreva uma mensagem ou anexe uma imagem para começar." : "Escreva uma mensagem para começar."
+      current.ai.images ? "Escreva uma mensagem ou anexe uma imagem ou arquivo para começar." : "Escreva uma mensagem ou anexe um arquivo para começar."
     }</p>`;
     t.append(hello);
   }
@@ -523,26 +777,66 @@ function updateComposer() {
   els.send.classList.toggle("stop", busy);
   els.send.disabled = !busy && !els.input.value.trim() && !pending.length;
   els.cmds.hidden = !(current?.ai.kind === "claude" || effortLevels(current?.ai).length);
-  const canImg = !!current?.ai.images;
-  els.attach.disabled = !canImg;
-  els.attach.title = canImg ? "Anexar imagem" : `${current?.ai.label ?? "Esta IA"} não aceita imagens`;
+  const claude = current?.ai.kind === "claude";
+  els.mode.hidden = !claude;
+  const md = modeOf(current);
+  els.box.dataset.mode = claude ? md.id : "";
+  els.mode.dataset.mode = md.id;
+  els.mode.innerHTML = `<i></i><span>${md.name}</span>`;
+  els.mode.title = `Modo ${md.name}: ${md.desc} Shift+Tab troca.`;
+  els.mode.setAttribute("aria-label", `Modo ${md.name}. Clique ou Shift+Tab para trocar.`);
+  els.attach.disabled = !current;
+  els.attach.title = current?.ai.images ? "Anexar imagens e arquivos (PDF, Word, Excel…)" : "Anexar arquivos (PDF, Word, Excel, texto…)";
   els.attachments.innerHTML = "";
+  const imgs = pending.filter((p) => p.image);
   pending.forEach((p, i) => {
-    const d = document.createElement("div");
-    d.className = "thumb";
-    const img = imageButton(p.data, "Anexo", () => openViewer(pending.map((x) => x.data), i));
+    const d = p.image ? document.createElement("div") : fileChip(p.name, p.size);
+    if (p.image) {
+      d.className = "thumb";
+      d.append(imageButton(p.data, p.name || "Anexo", () => openViewer(imgs.map((x) => x.data), imgs.indexOf(p))));
+    } else d.classList.add("removable");
     const rm = document.createElement("button");
     rm.type = "button";
-    rm.setAttribute("aria-label", "Remover anexo");
+    rm.className = "rm";
+    rm.setAttribute("aria-label", `Remover ${p.name || "anexo"}`);
     rm.innerHTML = icon.x;
     rm.onclick = () => {
       pending.splice(i, 1);
       updateComposer();
     };
-    d.append(img, rm);
+    d.append(rm);
     els.attachments.append(d);
   });
 }
+
+function modeCards(value: string | null | undefined): string {
+  const v = value ?? MODES[0].id;
+  return MODES.map(
+    (m) => `<button type="button" class="model mode-card" data-mode="${m.id}" aria-pressed="${m.id === v}"><span class="p-name"><i class="mode-dot"></i>${m.name}</span><span class="p-desc">${esc(m.desc)}</span></button>`,
+  ).join("");
+}
+
+/// Troca o modo da conversa. O Pass pede confirmação, porque libera tudo.
+async function setMode(id: string, target: { mode?: string | null } | null = current): Promise<boolean> {
+  if (!target) return false;
+  if (id === "bypassPermissions" && target.mode !== id) {
+    const ok = await ask(
+      "No modo Pass o Claude roda comandos e mexe em arquivos sem pedir permissão, inclusive fora da pasta da conversa. Use só quando confiar no que pediu.",
+      "Ligar o modo Pass?",
+      "Ligar Pass",
+    );
+    if (!ok) return false;
+  }
+  target.mode = id;
+  updateComposer();
+  if (!els.panel.hidden) renderPanel();
+  return true;
+}
+const cycleMode = () => {
+  const i = MODES.indexOf(modeOf(current));
+  setMode(MODES[(i + 1) % MODES.length].id);
+};
+els.mode.onclick = cycleMode;
 
 function renderAll() {
   closeSlash();
@@ -563,6 +857,7 @@ async function rescan() {
   ollamaInstalled = r.ollama_installed;
   scanning = false;
   renderAll();
+  if (ais.some((a) => a.kind === "codex")) invoke<ToolEffort>("tool_effort", { kind: "codex" }).then((t) => (toolEffort.codex = t));
   if (ais.some((a) => a.kind === "claude")) {
     slashCmds = null;
     loadClaudeInfo();
@@ -575,6 +870,7 @@ async function loadClaudeInfo() {
   claudeInfo = r;
   slashCmds = r.commands;
   claudeModel = r.model;
+  toolEffort.claude = await invoke<ToolEffort>("tool_effort", { kind: "claude" });
   usage = r.usage;
   renderUsage();
   updateSlash();
@@ -589,19 +885,30 @@ async function loadSummaries() {
 function pickAi(a: Ai) {
   const model = options[a.id]?.model ?? null;
   const effort = options[a.id]?.effort ?? null;
-  if (current && !current.id && !current.busy) Object.assign(current, { ai: a, model, effort });
-  else current = { id: null, ai: a, messages: [], model, effort };
-  if (!a.images) pending = [];
+  const mode = options[a.id]?.mode ?? null;
+  if (current && !current.id && !current.busy) Object.assign(current, { ai: a, model, effort, mode });
+  else current = { id: null, ai: a, messages: [], model, effort, mode };
+  pending = pending.map((p) => ({ ...p, image: a.images && p.data.startsWith("data:image/") }));
   // Com as configurações abertas, trocar de IA mostra as configurações da nova IA.
   if (settingsTab && !tabsFor(a).some(([id]) => id === settingsTab)) settingsTab = "geral";
   renderAll();
   if (!settingsTab) els.input.focus();
 }
 
+// Conversas respondendo agora: voltar a uma delas mostra a resposta ao vivo, não o arquivo.
+const live = new Map<string, Conv>();
+
 async function openConv(id: string) {
   if (current?.id === id) return;
+  const running = live.get(id);
+  if (running) {
+    current = running;
+    pending = [];
+    settingsTab = null;
+    return renderAll();
+  }
   const c = await invoke<Conv>("load_conversation", { id });
-  current = { id: c.id, ai: c.ai, messages: c.messages, model: c.model, effort: c.effort };
+  current = { id: c.id, ai: c.ai, messages: c.messages, model: c.model, effort: c.effort, mode: c.mode };
   pending = [];
   settingsTab = null;
   renderAll();
@@ -637,9 +944,17 @@ async function send() {
   }
   const text = els.input.value.trim();
   if (!text && !pending.length) return;
-  const images = pending;
+  const att = pending;
   const reply: Msg = { role: "assistant", text: "", images: [], streaming: true };
-  conv.messages.push({ role: "user", text, images: images.map((p) => p.data) }, reply);
+  conv.messages.push(
+    {
+      role: "user",
+      text,
+      images: att.filter((p) => p.image).map((p) => p.data),
+      files: att.filter((p) => !p.image).map((p) => ({ name: p.name, size: p.size, kind: "" })),
+    },
+    reply,
+  );
   conv.busy = true;
   els.input.value = "";
   autosize();
@@ -663,19 +978,26 @@ async function send() {
       if (!frame) frame = requestAnimationFrame(paint);
       return;
     }
+    if (ev.type === "ask") {
+      (reply.asks ??= []).push({ at: ev.at, request: ev.request, input: ev.input, answers: null });
+      if (!frame) frame = requestAnimationFrame(paint);
+      return;
+    }
     if (ev.type === "error") {
       conv.messages.push({ role: "assistant", text: ev.text, images: [], error: true });
     } else {
       reply.streaming = false;
       conv.busy = false;
-      if (!reply.text && !reply.thinking) conv.messages.splice(conv.messages.indexOf(reply), 1);
+      if (conv.id) live.delete(conv.id);
+      if (!reply.text && !reply.thinking && !reply.asks?.length) conv.messages.splice(conv.messages.indexOf(reply), 1);
       loadSummaries();
       if (conv.ai.kind === "claude") loadUsage();
     }
     if (current === conv) renderThread();
   };
   try {
-    conv.id = await invoke<string>("send", { convId: conv.id, ai: conv.ai, text, images, model: conv.model ?? null, effort: conv.effort ?? null, onEvent: ch });
+    conv.id = await invoke<string>("send", { convId: conv.id, ai: conv.ai, text, attachments: att.map((p) => ({ data: p.data, name: p.name })), model: conv.model ?? null, effort: conv.effort ?? null, mode: conv.ai.kind === "claude" ? modeOf(conv).id : null, onEvent: ch });
+    if (conv.busy) live.set(conv.id, conv);
     loadSummaries();
   } catch (e) {
     conv.busy = false;
@@ -687,15 +1009,19 @@ async function send() {
 
 // ---------- anexos ----------
 
-const ACCEPTED = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const IMAGES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const MAX_FILE = 25 * 1024 * 1024; // igual a files::MAX_BYTES
 
 function addFiles(files: Iterable<File>) {
-  if (!current?.ai.images) return;
+  if (!current) return;
   for (const f of files) {
-    if (!ACCEPTED.includes(f.type)) continue;
+    if (f.size > MAX_FILE) {
+      flash(`“${f.name}” passa de 25 MB`);
+      continue;
+    }
     const r = new FileReader();
     r.onload = () => {
-      pending.push({ data: r.result as string });
+      pending.push({ data: r.result as string, name: f.name, size: f.size, image: !!current?.ai.images && IMAGES.includes(f.type) });
       updateComposer();
     };
     r.readAsDataURL(f);
@@ -712,14 +1038,19 @@ document.addEventListener("paste", async (e) => {
   if (!current || els.composer.hidden) return;
   const dt = e.clipboardData;
   const files = [...(dt?.items ?? [])]
-    .filter((i) => i.kind === "file" && i.type.startsWith("image/"))
+    .filter((i) => i.kind === "file")
     .map((i) => i.getAsFile())
     .filter((f): f is File => !!f);
-  const hasImage = files.length > 0 || !!dt?.types.some((t) => t.startsWith("image/") || t === "Files");
+  const hasImage = files.some((f) => f.type.startsWith("image/")) || !!dt?.types.some((t) => t.startsWith("image/") || t === "Files");
   const hasText = !!dt?.types.includes("text/plain") && !!dt.getData("text/plain");
-  if (!hasImage && hasText) return; // texto comum: deixa o navegador colar
+  if (!files.length && !hasImage) return; // texto comum: deixa o navegador colar
+  if (!files.length && hasText) return;
+  if (files.length && files.some((f) => !f.type.startsWith("image/"))) {
+    e.preventDefault();
+    return addFiles(files);
+  }
   if (!current.ai.images) {
-    if (hasImage) flash(`${current.ai.label} não aceita imagens`);
+    flash(`${current.ai.label} não aceita imagens`);
     return;
   }
   e.preventDefault();
@@ -727,7 +1058,7 @@ document.addEventListener("paste", async (e) => {
   // O WebKitGTK nem sempre entrega a imagem no evento; o backend lê a área de transferência do sistema.
   const data = await invoke<string | null>("clipboard_image");
   if (data) {
-    pending.push({ data });
+    pending.push({ data, name: "imagem colada.png", size: Math.round((data.length * 3) / 4), image: true });
     updateComposer();
     els.input.focus();
   } else if (hasImage) flash("Não consegui ler a imagem copiada");
@@ -744,7 +1075,7 @@ function flash(text: string) {
 let dragDepth = 0;
 const main = document.querySelector<HTMLElement>(".main")!;
 main.addEventListener("dragenter", (e) => {
-  if (!current?.ai.images || !e.dataTransfer?.types.includes("Files")) return;
+  if (!current || !e.dataTransfer?.types.includes("Files")) return;
   dragDepth++;
   els.drop.hidden = false;
 });
@@ -830,9 +1161,9 @@ const THEMES: [string, string][] = [
 let editing: { name: string; isNew: boolean; content: string } | null = null;
 
 function tabsFor(a: Ai | undefined): [string, string][] {
-  if (a?.kind === "claude") return [["geral", "Geral"], ["skills", "Skills"], ["plugins", "Plugins"], ["mcps", "MCPs"], ["regras", "Regras"]];
-  if (a?.kind === "ollama") return [["geral", "Geral"], ["modelo", "Modelo"]];
-  return [["geral", "Geral"]];
+  if (a?.kind === "claude") return [["geral", "Geral"], ["conta", "Conta"], ["skills", "Skills"], ["plugins", "Plugins"], ["mcps", "MCPs"], ["regras", "Regras"]];
+  if (a?.kind === "ollama") return [["geral", "Geral"], ["modelo", "Modelo"], ["conta", "Conta"]];
+  return [["geral", "Geral"], ["conta", "Conta"]];
 }
 
 function openSettings() {
@@ -862,6 +1193,7 @@ function opts(): AiOptions {
     repeat_penalty: null,
     keep_alive: null,
     json: false,
+    mode: null,
     ...(current ? options[current.ai.id] : {}),
   };
 }
@@ -901,9 +1233,130 @@ function settingsView(): HTMLElement {
       }),
   );
   const body = wrap.querySelector<HTMLElement>(".tab-body")!;
-  const render: Record<string, (b: HTMLElement) => unknown> = { geral: tabGeral, skills: tabSkills, plugins: tabSkills, mcps: tabMcps, regras: tabRegras, modelo: tabModelo };
+  const render: Record<string, (b: HTMLElement) => unknown> = { geral: tabGeral, skills: tabSkills, plugins: tabSkills, mcps: tabMcps, regras: tabRegras, modelo: tabModelo, conta: tabConta };
   render[settingsTab ?? "geral"]?.(body);
   return wrap;
+}
+
+// ---------- aba Conta ----------
+
+const accounts: Record<string, Account> = {}; // cache por tipo de IA; some depois de entrar ou sair
+let login: { kind: string; log: string; done: boolean; ok: boolean; err?: string } | null = null;
+
+async function tabConta(body: HTMLElement) {
+  const kind = current!.ai.kind;
+  body.innerHTML = `<section class="s-card" id="acct"><h3>Conta do ${esc(KIND[kind])}</h3><p class="p-help">Verificando o login…</p></section>`;
+  let acc = accounts[kind];
+  if (!acc) {
+    try {
+      acc = accounts[kind] = await invoke<Account>("account", { kind });
+    } catch (e) {
+      body.querySelector(".p-help")!.textContent = String(e);
+      return;
+    }
+  }
+  if (settingsTab !== "conta" || current?.ai.kind !== kind) return;
+  const claude = kind === "claude";
+  const busy = login?.kind === kind && !login.done;
+  body.innerHTML = `<section class="s-card" id="acct">
+      <div class="acct-head"><h3>Conta do ${esc(KIND[kind])}</h3><span class="badge ${acc.logged_in ? "ok" : ""}"><i></i>${acc.logged_in ? "Com login" : "Sem login"}</span></div>
+      ${acc.facts.length ? `<div class="facts acct-facts">${acc.facts.map(([l, v]) => `<div><span>${esc(l)}</span><strong>${esc(v)}</strong></div>`).join("")}</div>` : ""}
+      ${acc.note ? `<p class="p-help acct-note">${esc(acc.note)}</p>` : ""}
+      <div class="s-row">${
+        acc.can_login && !busy
+          ? `<button type="button" class="btn-sm primary" data-login="">${acc.logged_in ? "Trocar de conta" : "Entrar"}</button>${
+              claude ? `<button type="button" class="btn-sm" data-login="console">Entrar com o Console (API)</button>` : ""
+            }${acc.logged_in ? `<button type="button" class="btn-sm danger" id="logout">Sair</button>` : ""}`
+          : ""
+      }<button type="button" class="btn-sm" id="acct-refresh">Verificar de novo</button><span class="s-status" id="acct-status"></span></div>
+    </section>
+    ${login?.kind === kind ? `<section class="s-card login-box" id="login-box"></section>` : ""}`;
+  if (claude) body.querySelector(".acct-note")?.remove();
+  const box = body.querySelector<HTMLElement>("#login-box");
+  if (box) renderLogin(box);
+  body.querySelectorAll<HTMLButtonElement>("[data-login]").forEach((b) => (b.onclick = () => startLogin(kind, b.dataset.login === "console")));
+  body.querySelector<HTMLButtonElement>("#acct-refresh")!.onclick = () => {
+    delete accounts[kind];
+    renderThread();
+  };
+  const out = body.querySelector<HTMLButtonElement>("#logout");
+  if (out)
+    out.onclick = async () => {
+      if (!(await ask(`O ${KIND[kind]} vai pedir login de novo, aqui e no terminal.`, "Sair da conta?", "Sair"))) return;
+      try {
+        await invoke("logout", { kind });
+        delete accounts[kind];
+        login = null;
+        renderThread();
+      } catch (e) {
+        status(body.querySelector("#acct-status"), String(e), "err");
+      }
+    };
+}
+
+function renderLogin(box: HTMLElement) {
+  const l = login!;
+  const url = [...l.log.matchAll(/https?:\/\/[^\s"'<>]+/g)].pop()?.[0];
+  const help = l.done
+    ? l.ok
+      ? "Pronto, login feito."
+      : "O login não terminou. Veja a mensagem abaixo e tente de novo."
+    : "O navegador deve abrir sozinho. Se não abrir, use o botão. Se a página mostrar um código, cole aqui.";
+  box.innerHTML = `<h3>${l.done ? (l.ok ? "Login feito" : "Login não concluído") : "Fazendo login…"}</h3><p class="p-help">${help}</p>
+    ${url && !l.done ? `<div class="s-row login-url"><button type="button" class="btn-sm" id="open-url">${icon.link}<span>Abrir no navegador</span></button></div>` : ""}
+    ${!l.done ? `<div class="s-row"><input class="s-input" id="login-code" placeholder="Código da página de login" aria-label="Código da página de login" autocomplete="off" /><button type="button" class="btn-sm primary" id="send-code">Enviar código</button><button type="button" class="btn-sm" id="cancel-login">Cancelar</button></div>` : ""}
+    <pre class="login-log"></pre>${l.err ? `<p class="s-status err"></p>` : ""}`;
+  box.querySelector(".login-log")!.textContent = l.log.trim() || "…";
+  if (l.err) box.querySelector(".s-status.err")!.textContent = l.err;
+  const openBtn = box.querySelector<HTMLButtonElement>("#open-url");
+  if (openBtn && url) openBtn.onclick = () => openUrl(url);
+  const code = box.querySelector<HTMLInputElement>("#login-code");
+  const sendCode = async () => {
+    if (!code?.value.trim()) return;
+    try {
+      await invoke("login_input", { text: code.value });
+      l.log += "\n(código enviado)\n";
+      code.value = "";
+    } catch (e) {
+      l.err = String(e);
+    }
+    renderLogin(box);
+  };
+  if (code) {
+    code.onkeydown = (e) => e.key === "Enter" && (e.preventDefault(), sendCode());
+    box.querySelector<HTMLButtonElement>("#send-code")!.onclick = sendCode;
+    box.querySelector<HTMLButtonElement>("#cancel-login")!.onclick = async () => {
+      await invoke("login_cancel");
+      login = null;
+      renderThread();
+    };
+  }
+}
+
+async function startLogin(kind: string, consoleMode: boolean) {
+  login = { kind, log: "", done: false, ok: false };
+  const ch = new Channel<{ text: string; done: boolean; ok: boolean }>();
+  ch.onmessage = (ev) => {
+    if (login?.kind !== kind) return;
+    login.log += ev.text;
+    if (ev.done) {
+      Object.assign(login, { done: true, ok: ev.ok });
+      delete accounts[kind];
+      if (kind === "claude") loadClaudeInfo();
+    }
+    const box = document.querySelector<HTMLElement>("#login-box");
+    if (ev.done || !box) {
+      if (settingsTab === "conta" && current?.ai.kind === kind) renderThread();
+    } else if (!box.querySelector("#login-code:focus")) renderLogin(box);
+    else box.querySelector(".login-log")!.textContent = login.log.trim();
+  };
+  renderThread();
+  try {
+    await invoke("login", { kind, console: consoleMode, onEvent: ch });
+  } catch (e) {
+    Object.assign(login, { done: true, ok: false, err: String(e) });
+    renderThread();
+  }
 }
 
 function tabGeral(body: HTMLElement) {
@@ -922,7 +1375,9 @@ function tabGeral(body: HTMLElement) {
             <span class="p-name">${m.name}</span><span class="p-desc">${m.id ? m.desc : esc(claudeModel ? `${m.desc}: ${claudeModel}` : m.desc)}</span></button>`,
         ).join("")}</div></section>
       <section class="s-card"><h3>Esforço padrão</h3><p class="p-help">Quanto o Claude pensa antes de responder, nas conversas novas. Em cada conversa dá para trocar pelo botão ⌘.</p>
-        <div id="def-effort">${effortPicker(a, o.effort)}</div></section>
+        <div id="def-effort">${effortPicker(a, o.effort, o.model)}</div></section>
+      <section class="s-card"><h3>Modo padrão</h3><p class="p-help">Usado nas conversas novas com o Claude. Na conversa, o botão de modo ao lado do ⌘ (ou Shift+Tab) troca.</p>
+        <div class="modes" id="def-mode">${modeCards(o.mode)}</div></section>
       <section class="s-card"><h3>Instrução extra</h3><p class="p-help">O Orbia acrescenta este texto às instruções do Claude, só nas conversas feitas aqui. Para valer também no terminal, use a aba Regras.</p>
         <textarea class="s-text" id="opt-system" rows="4" placeholder="Ex.: Responda sempre em português, de forma curta."></textarea>
         <div class="s-row"><button type="button" class="btn-sm primary" id="save-system">Salvar</button><span class="s-status"></span></div></section>`
@@ -941,11 +1396,21 @@ function tabGeral(body: HTMLElement) {
         : ""
     }`;
   body.querySelectorAll<HTMLButtonElement>(".theme-card").forEach((b) => (b.onclick = () => setTheme(b.dataset.t!)));
-  body.querySelectorAll<HTMLButtonElement>(".model").forEach(
+  body.querySelectorAll<HTMLButtonElement>(".model:not(.mode-card)").forEach(
     (b) =>
       (b.onclick = async () => {
         await saveOpts({ model: b.dataset.model || null });
         if (current && !current.id) current.model = options[current.ai.id].model;
+        renderAll();
+      }),
+  );
+  body.querySelectorAll<HTMLButtonElement>("#def-mode .mode-card").forEach(
+    (b) =>
+      (b.onclick = async () => {
+        const t = { mode: opts().mode };
+        if (!(await setMode(b.dataset.mode!, t))) return;
+        await saveOpts({ mode: t.mode });
+        if (current && !current.id) current.mode = t.mode;
         renderAll();
       }),
   );
@@ -1420,7 +1885,8 @@ function renderPanel() {
       ).join("")}</div></section>`
         : ""
     }
-    ${effortLevels(a).length ? `<section><h3>${a.kind === "ollama" ? "Raciocínio" : "Esforço"}</h3>${effortPicker(a, current.effort)}</section>` : ""}
+    ${claude ? `<section><h3>Modo</h3><p class="p-help">Quanto o Claude pode fazer sem perguntar. Shift+Tab na caixa de mensagem troca.</p><div class="modes">${modeCards(current.mode)}</div></section>` : ""}
+    ${effortLevels(a).length ? `<section><h3>${a.kind === "ollama" ? "Raciocínio" : "Esforço"}</h3>${effortPicker(a, current.effort, current.model)}</section>` : ""}
     ${conversa.length ? `<section><h3>Conversa</h3><p class="p-help">Um clique roda o comando nesta conversa.</p>${conversa.map(cmdRow).join("")}</section>` : ""}
     ${plugins.length ? `<section><h3>Comandos de plugins</h3>${plugins.map(cmdRow).join("")}</section>` : ""}
     ${
@@ -1430,7 +1896,7 @@ function renderPanel() {
         <button type="button" class="btn-sm" data-open="mcps">Gerenciar MCPs</button></div></section>`
         : ""
     }`;
-  els.panel.querySelectorAll<HTMLButtonElement>(".model").forEach(
+  els.panel.querySelectorAll<HTMLButtonElement>(".model:not(.mode-card)").forEach(
     (b) =>
       (b.onclick = () => {
         current!.model = b.dataset.model || null;
@@ -1438,6 +1904,7 @@ function renderPanel() {
         renderPanel();
       }),
   );
+  els.panel.querySelectorAll<HTMLButtonElement>(".mode-card").forEach((b) => (b.onclick = () => setMode(b.dataset.mode!)));
   bindEffort(els.panel, (e) => {
     current!.effort = e;
     renderTop();
@@ -1516,6 +1983,10 @@ els.input.addEventListener("keydown", (e) => {
       e.preventDefault();
       return closeSlash();
     }
+  }
+  if (e.key === "Tab" && e.shiftKey && current?.ai.kind === "claude") {
+    e.preventDefault();
+    return cycleMode();
   }
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();

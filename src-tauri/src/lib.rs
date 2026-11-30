@@ -1,3 +1,5 @@
+mod auth;
+mod files;
 mod settings;
 mod tools;
 
@@ -21,6 +23,9 @@ struct Conversation {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    /// Claude: modo de permissão (`tools::MODES`).
+    #[serde(default)]
+    mode: Option<String>,
     messages: Vec<Msg>,
     updated: u64,
 }
@@ -37,6 +42,8 @@ struct Summary {
 #[derive(Deserialize)]
 struct Upload {
     data: String, // data URL
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -45,6 +52,8 @@ enum Ev {
     Delta { text: String },
     Thinking { text: String },
     Error { text: String },
+    /// Pergunta do Claude; `at` = posição na resposta (UTF-16).
+    Ask { request: String, input: serde_json::Value, at: usize },
     Done,
 }
 
@@ -211,6 +220,47 @@ async fn mcp_remove(name: String) -> Result<String, String> {
     blocking(move || settings::mcp_remove(&name)).await?
 }
 
+// ---------- conta (login) ----------
+
+#[derive(Serialize, Clone)]
+struct LoginEv {
+    text: String,
+    done: bool,
+    ok: bool,
+}
+
+#[tauri::command]
+fn tool_effort(kind: String) -> tools::ToolEffort {
+    tools::tool_effort(&kind, &settings::home())
+}
+
+#[tauri::command]
+async fn account(kind: String) -> Result<auth::Account, String> {
+    blocking(move || auth::account(&kind)).await?
+}
+
+#[tauri::command]
+async fn logout(kind: String) -> Result<String, String> {
+    blocking(move || auth::logout(&kind)).await?
+}
+
+#[tauri::command]
+fn login(logins: State<Arc<auth::Logins>>, kind: String, console: bool, on_event: Channel<LoginEv>) -> Result<(), String> {
+    auth::login(logins.inner().clone(), &kind, console, move |text, done, ok| {
+        let _ = on_event.send(LoginEv { text, done, ok });
+    })
+}
+
+#[tauri::command]
+fn login_input(logins: State<Arc<auth::Logins>>, text: String) -> Result<(), String> {
+    logins.input(&text)
+}
+
+#[tauri::command]
+fn login_cancel(logins: State<Arc<auth::Logins>>) {
+    logins.cancel();
+}
+
 #[tauri::command]
 async fn clipboard_image() -> Option<String> {
     tauri::async_runtime::spawn_blocking(tools::clipboard_png).await.ok().flatten()
@@ -257,11 +307,57 @@ fn delete_conversation(app: AppHandle, id: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Resposta do usuário a uma pergunta do Claude. `answers` None = pulou a pergunta.
+/// Num plano (modo Planejar), `answers["aprovado"] == "sim"` executa; senão `answers["ajuste"]` volta ao Claude.
+#[tauri::command]
+fn answer(runs: State<Runs>, id: String, request: String, answers: Option<HashMap<String, String>>) -> Result<(), String> {
+    let r = runs.0.lock().unwrap().get(&id).cloned().ok_or("A IA já terminou de responder.")?;
+    let mut asks = r.asks.lock().unwrap();
+    let ask = asks.iter_mut().find(|a| a.request == request && a.answers.is_none()).ok_or("Essa pergunta já foi respondida.")?;
+    let plan = ask.input.get("plan").is_some();
+    let approved = answers.as_ref().and_then(|a| a.get("aprovado")).is_some_and(|v| v == "sim");
+    let response = match &answers {
+        // Aprovar o plano sai do modo Planejar para o Executar, como no terminal.
+        _ if plan && approved => serde_json::json!({
+            "behavior": "allow",
+            "updatedInput": ask.input,
+            "updatedPermissions": [{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }],
+        }),
+        _ if plan => {
+            let tweak = answers.as_ref().and_then(|a| a.get("ajuste")).map(|s| s.trim()).filter(|s| !s.is_empty());
+            serde_json::json!({ "behavior": "deny", "message": match tweak {
+                Some(t) => format!("O usuário quer mudar o plano antes de executar: {t}"),
+                None => "O usuário ainda não aprovou o plano. Pare aqui e espere a próxima mensagem dele.".to_string(),
+            }})
+        }
+        Some(a) => {
+            let mut input = ask.input.clone();
+            input["answers"] = serde_json::json!(a);
+            serde_json::json!({ "behavior": "allow", "updatedInput": input })
+        }
+        None => serde_json::json!({ "behavior": "deny", "message": "O usuário preferiu não responder. Siga com o que fizer mais sentido." }),
+    };
+    r.reply(&tools::permission(&request, response))?;
+    ask.answers = Some(serde_json::json!(answers.unwrap_or_default()));
+    Ok(())
+}
+
 #[tauri::command]
 fn stop(runs: State<Runs>, id: String) {
     if let Some(r) = runs.0.lock().unwrap().get(&id) {
         r.stop();
     }
+}
+
+/// A conversa com a resposta da IA (o que chegou até agora) no fim.
+fn with_reply(conv: &Conversation, session: &Option<String>, reply: &str, thinking: &str, asks: Vec<tools::Ask>) -> Conversation {
+    let mut c = conv.clone();
+    c.session = session.clone();
+    if !reply.is_empty() || !thinking.is_empty() || !asks.is_empty() {
+        c.messages.push(Msg { role: "assistant".into(), text: reply.into(), thinking: thinking.into(), asks, ..Default::default() });
+    }
+    c.updated = now() as u64;
+    c
 }
 
 /// Salva a mensagem, roda a IA em segundo plano e devolve o id da conversa na hora.
@@ -272,9 +368,10 @@ fn send(
     conv_id: Option<String>,
     ai: Ai,
     text: String,
-    images: Vec<Upload>,
+    attachments: Vec<Upload>,
     model: Option<String>,
     effort: Option<String>,
+    mode: Option<String>,
     on_event: Channel<Ev>,
 ) -> Result<String, String> {
     let mut conv = match &conv_id {
@@ -283,7 +380,7 @@ fn send(
             let id = format!("{:x}", now());
             let title: String = text.lines().next().unwrap_or("").chars().take(48).collect();
             let title = if title.trim().is_empty() { "Imagem".into() } else { title };
-            Conversation { id, title, ai, session: None, model: None, effort: None, messages: vec![], updated: 0 }
+            Conversation { id, title, ai, session: None, model: None, effort: None, mode: None, messages: vec![], updated: 0 }
         }
     };
     let id = conv.id.clone();
@@ -292,16 +389,23 @@ fn send(
     }
     let dir = work_dir(&app, &id)?;
     let mut names = vec![];
-    for (i, up) in images.iter().enumerate() {
-        let (head, b64) = up.data.split_once(',').ok_or("imagem inválida")?;
+    let mut attached = vec![];
+    for (i, up) in attachments.iter().enumerate() {
+        let (head, b64) = up.data.split_once(',').ok_or("anexo inválido")?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| "anexo inválido")?;
         let ext = match head {
             h if h.starts_with("data:image/png") => "png",
             h if h.starts_with("data:image/jpeg") => "jpg",
             h if h.starts_with("data:image/webp") => "webp",
             h if h.starts_with("data:image/gif") => "gif",
-            _ => return Err("Formato de imagem não aceito. Use PNG, JPG, WebP ou GIF.".into()),
+            _ => "",
         };
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| "imagem inválida")?;
+        // Imagem vai como imagem só para quem enxerga; o resto (e imagem para quem não enxerga) vira arquivo.
+        if ext.is_empty() || !conv.ai.images {
+            let original = if up.name.is_empty() { format!("arquivo-{}", i + 1) } else { up.name.clone() };
+            attached.push(files::save(&dir, &original, &bytes)?);
+            continue;
+        }
         let name = format!("imagem-{}-{}.{ext}", now(), i + 1);
         std::fs::write(dir.join(&name), bytes).map_err(|e| e.to_string())?;
         names.push(name);
@@ -309,8 +413,10 @@ fn send(
     // Só aliases conhecidos chegam ao CLI.
     conv.model = model.filter(|m| ["opus", "sonnet", "haiku"].contains(&m.as_str()));
     conv.effort = effort.filter(|e| tools::effort_levels(&conv.ai).contains(&e.as_str()));
+    conv.mode = mode.filter(|m| conv.ai.kind == "claude" && tools::MODES.contains(&m.as_str()));
     let history = conv.messages.clone();
-    conv.messages.push(Msg { role: "user".into(), text: text.clone(), images: names.clone(), error: false, thinking: String::new() });
+    let turn = Msg { role: "user".into(), text, images: names, files: attached, ..Default::default() };
+    conv.messages.push(turn.clone());
     conv.updated = now() as u64;
     write_conv(&app, &conv)?;
 
@@ -322,31 +428,56 @@ fn send(
         let mut thinking = String::new();
         let mut error: Option<String> = None;
         let mut session = conv.session.clone();
-        tools::run(&conv.ai, &dir, &history, &text, &names, session.clone().as_deref(), conv.model.as_deref(), conv.effort.as_deref(), &opts, &running, &mut |o| match o {
-            Out::Text(t) => {
-                reply.push_str(&t);
-                let _ = on_event.send(Ev::Delta { text: t });
+        let r = running.clone();
+        // Grava no meio do turno também: se o app fechar enquanto o Claude espera uma resposta,
+        // a conversa não perde a sessão, o que já veio da resposta nem as perguntas respondidas.
+        let mut saved_answers = 0;
+        let save = |session: &Option<String>, reply: &str, thinking: &str| {
+            let asks = r.asks.lock().unwrap().clone();
+            let _ = write_conv(&app, &with_reply(&conv, session, reply, thinking, asks));
+        };
+        tools::run(&conv.ai, &dir, &history, &turn, session.clone().as_deref(), conv.model.as_deref(), conv.effort.as_deref(), conv.mode.as_deref(), &opts, &running, &mut |o| {
+            match o {
+                Out::Text(t) => {
+                    reply.push_str(&t);
+                    let _ = on_event.send(Ev::Delta { text: t });
+                }
+                Out::Thinking(t) => {
+                    thinking.push_str(&t);
+                    let _ = on_event.send(Ev::Thinking { text: t });
+                }
+                Out::Session(s) => {
+                    if session.as_deref() != Some(s.as_str()) {
+                        session = Some(s);
+                        save(&session, &reply, &thinking);
+                    }
+                }
+                Out::Error(e) => {
+                    let _ = on_event.send(Ev::Error { text: e.clone() });
+                    error = Some(e);
+                }
+                Out::Ask { request, input } => {
+                    let at = reply.encode_utf16().count();
+                    r.asks.lock().unwrap().push(tools::Ask { at, request: request.clone(), input: input.clone(), answers: None });
+                    save(&session, &reply, &thinking);
+                    let _ = on_event.send(Ev::Ask { request, input, at });
+                }
+                Out::Reply(_) | Out::End => {}
             }
-            Out::Thinking(t) => {
-                thinking.push_str(&t);
-                let _ = on_event.send(Ev::Thinking { text: t });
-            }
-            Out::Session(s) => session = Some(s),
-            Out::Error(e) => {
-                let _ = on_event.send(Ev::Error { text: e.clone() });
-                error = Some(e);
+            // Resposta nova a uma pergunta: grava assim que o Claude volta a escrever.
+            let answered = r.asks.lock().unwrap().iter().filter(|a| a.answers.is_some()).count();
+            if answered > saved_answers {
+                saved_answers = answered;
+                save(&session, &reply, &thinking);
             }
         });
-        conv.session = session;
-        if !reply.is_empty() || !thinking.is_empty() {
-            conv.messages.push(Msg { role: "assistant".into(), text: reply, thinking, ..Default::default() });
-        }
+        let asks = std::mem::take(&mut *running.asks.lock().unwrap());
+        let mut done = with_reply(&conv, &session, &reply, &thinking, asks);
         if let Some(e) = error {
-            conv.messages.push(Msg { role: "assistant".into(), text: e, error: true, ..Default::default() });
+            done.messages.push(Msg { role: "assistant".into(), text: e, error: true, ..Default::default() });
         }
-        conv.updated = now() as u64;
-        let _ = write_conv(&app, &conv);
-        app.state::<Runs>().0.lock().unwrap().remove(&conv.id);
+        let _ = write_conv(&app, &done);
+        app.state::<Runs>().0.lock().unwrap().remove(&done.id);
         let _ = on_event.send(Ev::Done);
     });
     Ok(id)
@@ -357,6 +488,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(Runs::default())
+        .manage(Arc::new(auth::Logins::default()))
         .invoke_handler(tauri::generate_handler![
             scan,
             commands,
@@ -374,7 +506,29 @@ pub fn run() {
             marketplace_add,
             claude_usage,
             mcp_add,
-            mcp_remove, list_conversations, load_conversation, delete_conversation, stop, send])
+            mcp_remove, list_conversations, load_conversation, delete_conversation, answer, stop, send, account, logout, login, login_input, login_cancel, tool_effort])
         .run(tauri::generate_context!())
         .expect("erro ao abrir o Orbia");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_snapshot() {
+        let ai = Ai { id: "claude".into(), kind: "claude".into(), model: None, label: "Claude".into(), images: true, think: false };
+        let user = Msg { role: "user".into(), text: "oi".into(), ..Default::default() };
+        let conv = Conversation { id: "a1".into(), title: "oi".into(), ai, session: None, model: None, effort: None, mode: None, messages: vec![user], updated: 0 };
+        // Só a sessão: nada de mensagem vazia da IA, mas a sessão já fica guardada.
+        let c = with_reply(&conv, &Some("s1".into()), "", "", vec![]);
+        assert_eq!((c.session.as_deref(), c.messages.len()), (Some("s1"), 1));
+        // Pergunta pendente no meio da resposta: vai para o arquivo junto com o texto parcial.
+        let ask = tools::Ask { at: 3, request: "r1".into(), input: serde_json::json!({ "questions": [] }), answers: None };
+        let c = with_reply(&conv, &Some("s1".into()), "Ok.", "", vec![ask]);
+        let back: Conversation = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(back.messages[1].text, "Ok.");
+        assert_eq!(back.messages[1].asks[0].request, "r1");
+        assert!(back.messages[1].asks[0].answers.is_none());
+    }
 }
