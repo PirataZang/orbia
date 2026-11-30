@@ -74,6 +74,9 @@ pub struct AiOptions {
     /// Claude: modo de permissão padrão para novas conversas (ver `MODES`).
     #[serde(default)]
     pub mode: Option<String>,
+    /// IAs locais: skills do Orbia sempre ativas neste modelo (vão nas instruções de sistema).
+    #[serde(default)]
+    pub skills: Vec<String>,
 }
 
 /// Modos de permissão do Claude Code que o Orbia oferece (`--permission-mode`).
@@ -132,6 +135,8 @@ impl AiOptions {
         self.repeat_penalty = self.repeat_penalty.map(|v| v.clamp(0.0, 3.0));
         self.keep_alive = self.keep_alive.filter(|k| ["0", "5m", "30m", "1h", "-1"].contains(&k.as_str()));
         self.mode = self.mode.filter(|m| MODES.contains(&m.as_str()));
+        self.skills.retain(|n| !n.is_empty() && n.len() <= 64);
+        self.skills.dedup();
         Ok(self)
     }
 }
@@ -157,6 +162,25 @@ pub struct Msg {
     /// Perguntas que o Claude fez no meio da resposta (AskUserQuestion) e o que o usuário escolheu.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<Ask>,
+    /// IAs locais: skill do Orbia chamada com `/nome` nesta mensagem (cópia do texto, para o histórico não mudar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<SkillUse>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct SkillUse {
+    pub name: String,
+    pub content: String,
+}
+
+/// O que o Ollama recebe de uma mensagem: o texto, a skill chamada e os arquivos anexados.
+fn ollama_content(m: &Msg, workdir: &Path) -> String {
+    let mut text = m.text.clone();
+    if let Some(sk) = &m.skill {
+        let rest = m.text.trim_start().strip_prefix(&format!("/{}", sk.name)).unwrap_or(&m.text).trim();
+        text = format!("Siga as instruções da skill “{}” para atender ao pedido.\n\n<skill>\n{}\n</skill>\n\nPedido: {}", sk.name, sk.content, if rest.is_empty() { "(sem texto; aplique a skill)" } else { rest });
+    }
+    text + &files::prompt(workdir, &m.files, false)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -462,7 +486,7 @@ pub fn claude_commands(workdir: &Path) -> ClaudeInfo {
     init.map(|v| ClaudeInfo {
         commands: slash_list(&v, &home),
         model: v["model"].as_str().map(String::from),
-        user_skills: crate::settings::user_skills(&home),
+        user_skills: crate::settings::user_skills(&crate::settings::claude_skills(&home)),
         plugins: crate::settings::plugins(&home, &v),
         mcps: crate::settings::mcps(&v),
         usage: parse_usage(&result),
@@ -876,7 +900,7 @@ fn ollama(
         .iter()
         .filter(|m| !m.error)
         .chain([turn])
-        .map(|m| json!({ "role": m.role, "content": m.text.clone() + &files::prompt(workdir, &m.files, false), "images": b64(&m.images) })));
+        .map(|m| json!({ "role": m.role, "content": ollama_content(m, workdir), "images": b64(&m.images) })));
     let body = ollama_body(ai, messages, effort, opts).to_string();
     let resp = match ureq::post(&format!("{OLLAMA}/api/chat")).send_string(&body) {
         Ok(r) => r,
@@ -921,6 +945,15 @@ mod tests {
                 Out::End => "END".into(),
             })
             .collect()
+    }
+
+    #[test]
+    fn skill_in_ollama_message() {
+        let m = Msg { role: "user".into(), text: "/resumir este texto".into(), skill: Some(SkillUse { name: "resumir".into(), content: "Seja breve.".into() }), ..Default::default() };
+        let c = ollama_content(&m, Path::new("/nao-existe"));
+        assert!(c.contains("<skill>\nSeja breve.\n</skill>") && c.ends_with("Pedido: este texto"), "{c}");
+        let plain = Msg { role: "user".into(), text: "oi".into(), ..Default::default() };
+        assert_eq!(ollama_content(&plain, Path::new("/nao-existe")), "oi");
     }
 
     #[test]

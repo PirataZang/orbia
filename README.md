@@ -61,6 +61,7 @@ A engrenagem abre as configurações da IA da conversa atual; ao trocar de IA na
 
 - **Claude:** modelo e esforço padrão (de low a max), uma instrução extra só para as conversas no Orbia, suas skills (criar, editar, apagar), plugins (instalar, ativar e desativar), MCPs (ver o status, adicionar e remover) e as regras do `~/.claude/CLAUDE.md`. As mudanças valem também no terminal. Antes de salvar um arquivo, o Orbia guarda uma cópia `.bak`.
 - **Ollama:** detalhes de cada modelo, pensar antes de responder (`think` ligado ou desligado; níveis no gpt-oss), instrução de sistema, temperatura, tamanho do contexto e opções avançadas (tamanho máximo da resposta, tempo na memória, semente, top-k, top-p, min-p, penalidade de repetição, resposta em JSON). Ficam guardados no Orbia. Com o pensar ligado, o raciocínio do modelo aparece recolhido acima da resposta.
+- **Skills no Ollama:** o Ollama não tem skills próprias, então o Orbia guarda as dele, no mesmo formato `SKILL.md` do Claude. Crie na aba Skills ou copie as suas de `~/.claude/skills`. Na conversa, `/nome` no começo da mensagem aplica a skill; ligada em "Sempre ativa", ela vai nas instruções de todas as conversas com aquele modelo.
 - **Codex:** esforço padrão.
 - **Conta (todas):** se a IA está com login e com qual conta. Entrar e sair do Claude, do Codex e do Ollama (para os modelos na nuvem) usa os comandos oficiais de cada um, sem abrir o terminal. O Gemini só faz login dentro dele, então a aba mostra o comando.
 

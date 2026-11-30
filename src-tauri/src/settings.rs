@@ -57,14 +57,19 @@ fn write_with_backup(path: &Path, content: &str) -> Result<(), String> {
 }
 
 // ---------- skills ----------
+// `root` é a pasta de skills: `~/.claude/skills` (Claude) ou a do Orbia (IAs locais).
 
-fn skill_file(home: &Path, name: &str) -> Result<PathBuf, String> {
-    valid(name, "-_.")?;
-    Ok(home.join(".claude").join("skills").join(name).join("SKILL.md"))
+pub fn claude_skills(home: &Path) -> PathBuf {
+    home.join(".claude").join("skills")
 }
 
-pub fn user_skills(home: &Path) -> Vec<UserSkill> {
-    let mut v: Vec<UserSkill> = std::fs::read_dir(home.join(".claude").join("skills"))
+fn skill_file(root: &Path, name: &str) -> Result<PathBuf, String> {
+    valid(name, "-_.")?;
+    Ok(root.join(name).join("SKILL.md"))
+}
+
+pub fn user_skills(root: &Path) -> Vec<UserSkill> {
+    let mut v: Vec<UserSkill> = std::fs::read_dir(root)
         .map(|rd| rd.flatten().collect::<Vec<_>>())
         .unwrap_or_default()
         .into_iter()
@@ -77,16 +82,34 @@ pub fn user_skills(home: &Path) -> Vec<UserSkill> {
     v
 }
 
-pub fn read_skill(home: &Path, name: &str) -> Result<String, String> {
-    std::fs::read_to_string(skill_file(home, name)?).map_err(|_| "Skill não encontrada.".into())
+pub fn read_skill(root: &Path, name: &str) -> Result<String, String> {
+    std::fs::read_to_string(skill_file(root, name)?).map_err(|_| "Skill não encontrada.".into())
 }
 
-pub fn save_skill(home: &Path, name: &str, content: &str) -> Result<(), String> {
-    write_with_backup(&skill_file(home, name)?, content)
+pub fn save_skill(root: &Path, name: &str, content: &str) -> Result<(), String> {
+    write_with_backup(&skill_file(root, name)?, content)
 }
 
-pub fn delete_skill(home: &Path, name: &str) -> Result<(), String> {
-    let file = skill_file(home, name)?;
+/// Copia o SKILL.md de uma skill do Claude para a pasta do Orbia (sem sobrescrever).
+pub fn import_skill(from: &Path, to: &Path, name: &str) -> Result<(), String> {
+    let dest = skill_file(to, name)?;
+    if dest.exists() {
+        return Err(format!("Já existe uma skill “{name}” aqui."));
+    }
+    write_with_backup(&dest, &read_skill(from, name)?)
+}
+
+/// Texto da skill sem o cabeçalho `---` (nome e descrição), que é o que vai para o modelo.
+pub fn skill_body(md: &str) -> &str {
+    md.strip_prefix("---")
+        .and_then(|r| r.split_once("\n---"))
+        .map(|(_, body)| body.trim_start_matches(|c| c == '-' || c == '\n' || c == '\r'))
+        .unwrap_or(md)
+        .trim()
+}
+
+pub fn delete_skill(root: &Path, name: &str) -> Result<(), String> {
+    let file = skill_file(root, name)?;
     std::fs::remove_dir_all(file.parent().unwrap()).map_err(|e| format!("Não consegui apagar: {e}"))
 }
 
@@ -214,18 +237,25 @@ mod tests {
         let home = std::env::temp_dir().join(format!("orbia-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
 
-        save_skill(&home, "minha-skill", "---\ndescription: Primeira\n---\n").unwrap();
-        save_skill(&home, "minha-skill", "---\ndescription: Segunda\n---\n").unwrap();
+        let root = claude_skills(&home);
+        save_skill(&root, "minha-skill", "---\ndescription: Primeira\n---\n").unwrap();
+        save_skill(&root, "minha-skill", "---\ndescription: Segunda\n---\n").unwrap();
         let bak = std::fs::read_to_string(home.join(".claude/skills/minha-skill/SKILL.md.bak")).unwrap();
         assert!(bak.contains("Primeira"), "a cópia .bak guarda a versão anterior");
-        assert_eq!(user_skills(&home), [UserSkill { name: "minha-skill".into(), description: "Segunda".into() }]);
-        assert!(read_skill(&home, "minha-skill").unwrap().contains("Segunda"));
+        assert_eq!(user_skills(&root), [UserSkill { name: "minha-skill".into(), description: "Segunda".into() }]);
+        assert!(read_skill(&root, "minha-skill").unwrap().contains("Segunda"));
 
-        assert!(save_skill(&home, "../fora", "x").is_err(), "nome com caminho é recusado");
-        assert!(save_skill(&home, "", "x").is_err());
+        assert!(save_skill(&root, "../fora", "x").is_err(), "nome com caminho é recusado");
+        assert!(save_skill(&root, "", "x").is_err());
 
-        delete_skill(&home, "minha-skill").unwrap();
-        assert!(user_skills(&home).is_empty());
+        let local = home.join("orbia-skills");
+        import_skill(&root, &local, "minha-skill").unwrap();
+        assert!(import_skill(&root, &local, "minha-skill").unwrap_err().contains("Já existe"));
+        assert_eq!(user_skills(&local)[0].description, "Segunda");
+        assert_eq!(skill_body("---\nname: a\ndescription: b\n---\n\n# Faça\nisso\n"), "# Faça\nisso");
+        assert_eq!(skill_body("sem cabeçalho"), "sem cabeçalho");
+        delete_skill(&root, "minha-skill").unwrap();
+        assert!(user_skills(&root).is_empty());
 
         assert_eq!(read_rules(&home), "");
         save_rules(&home, "regra 1").unwrap();

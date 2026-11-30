@@ -53,6 +53,7 @@ type AiOptions = {
   keep_alive: string | null;
   json: boolean;
   mode: string | null;
+  skills: string[];
 };
 type Usage = { label: string; percent: number; resets: string };
 type ClaudeInfo = {
@@ -700,7 +701,7 @@ function renderThread() {
   }
   for (const m of current.messages) t.append(msgEl(m));
   els.kbd.textContent = `Enter envia · Shift+Enter quebra a linha${
-    current.ai.kind === "ollama" ? " · tudo roda no seu computador" : current.ai.kind === "claude" ? " · / mostra as skills" : ""
+    current.ai.kind === "ollama" ? ` · tudo roda no seu computador${localSkills.length ? " · / mostra as skills" : ""}` : current.ai.kind === "claude" ? " · / mostra as skills" : ""
   }`;
   updateComposer();
   els.scroll.scrollTop = els.scroll.scrollHeight;
@@ -857,6 +858,7 @@ async function rescan() {
   ollamaInstalled = r.ollama_installed;
   scanning = false;
   renderAll();
+  if (ais.some((a) => a.kind === "ollama")) loadLocalSkills();
   if (ais.some((a) => a.kind === "codex")) invoke<ToolEffort>("tool_effort", { kind: "codex" }).then((t) => (toolEffort.codex = t));
   if (ais.some((a) => a.kind === "claude")) {
     slashCmds = null;
@@ -1095,10 +1097,18 @@ main.addEventListener("drop", (e) => {
 
 // ---------- menu de comandos com / ----------
 
+/// O que o "/" lista: as skills do Claude Code ou, nas IAs locais, as skills do Orbia.
+function slashSource(): SlashCmd[] | null {
+  if (current?.ai.kind === "claude") return slashCmds;
+  return localSkills.map((s) => ({ ...s, skill: true }));
+}
+
 function updateSlash() {
-  const m = current?.ai.kind === "claude" ? els.input.value.match(/^\/(\S*)$/) : null;
+  const local = current?.ai.kind === "ollama";
+  const m = current?.ai.kind === "claude" || (local && localSkills.length) ? els.input.value.match(/^\/(\S*)$/) : null;
   if (!m) return closeSlash();
   const q = m[1].toLowerCase();
+  const slashCmds = slashSource();
   if (slashCmds) {
     const rank = (c: SlashCmd) => {
       const n = c.name.toLowerCase();
@@ -1158,11 +1168,21 @@ const THEMES: [string, string][] = [
   ["branco", "Branco"],
   ["preto", "Preto"],
 ];
-let editing: { name: string; isNew: boolean; content: string } | null = null;
+// `local`: skill do Orbia para IAs locais (Ollama); senão do Claude Code.
+let editing: { name: string; isNew: boolean; content: string; local?: boolean } | null = null;
+
+type SkillInfo = { name: string; description: string };
+let localSkills: SkillInfo[] = [];
+let claudeSkillsToCopy: SkillInfo[] = [];
+async function loadLocalSkills() {
+  const r = await invoke<{ skills: SkillInfo[]; claude: SkillInfo[] }>("local_skills");
+  localSkills = r.skills;
+  claudeSkillsToCopy = r.claude;
+}
 
 function tabsFor(a: Ai | undefined): [string, string][] {
   if (a?.kind === "claude") return [["geral", "Geral"], ["conta", "Conta"], ["skills", "Skills"], ["plugins", "Plugins"], ["mcps", "MCPs"], ["regras", "Regras"]];
-  if (a?.kind === "ollama") return [["geral", "Geral"], ["modelo", "Modelo"], ["conta", "Conta"]];
+  if (a?.kind === "ollama") return [["geral", "Geral"], ["modelo", "Modelo"], ["skills", "Skills"], ["conta", "Conta"]];
   return [["geral", "Geral"], ["conta", "Conta"]];
 }
 
@@ -1194,6 +1214,7 @@ function opts(): AiOptions {
     keep_alive: null,
     json: false,
     mode: null,
+    skills: [],
     ...(current ? options[current.ai.id] : {}),
   };
 }
@@ -1234,6 +1255,7 @@ function settingsView(): HTMLElement {
   );
   const body = wrap.querySelector<HTMLElement>(".tab-body")!;
   const render: Record<string, (b: HTMLElement) => unknown> = { geral: tabGeral, skills: tabSkills, plugins: tabSkills, mcps: tabMcps, regras: tabRegras, modelo: tabModelo, conta: tabConta };
+  if (settingsTab === "skills" && current?.ai.kind === "ollama") render.skills = tabLocalSkills;
   render[settingsTab ?? "geral"]?.(body);
   return wrap;
 }
@@ -1668,6 +1690,93 @@ ${pluginsTab ? `
   );
 }
 
+function tabLocalSkills(body: HTMLElement) {
+  if (editing) return skillEditor(body);
+  const on = new Set(opts().skills);
+  const mine = new Set(localSkills.map((s) => s.name));
+  const copy = claudeSkillsToCopy.filter((s) => !mine.has(s.name));
+  body.innerHTML = `<div class="s-toolbar"><input type="search" class="s-input" id="skill-q" placeholder="Procurar skill…" aria-label="Procurar"><button type="button" class="btn-sm primary" id="new-skill">Nova skill</button></div>
+    <section class="s-card"><h3>Skills do Orbia <span class="count">${localSkills.length}</span></h3>
+      <p class="p-help">O Ollama não tem skills próprias, então o Orbia guarda as dele e entrega ao modelo. Digite <code>/nome</code> no começo da mensagem para usar uma skill naquela mensagem, ou deixe ela sempre ativa neste modelo. Valem para todos os modelos do Ollama.</p>
+      <div class="s-list">${
+        localSkills
+          .map(
+            (s) => `<div class="s-item" data-q="${esc((s.name + " " + s.description).toLowerCase())}"><div class="s-main"><span class="p-name">/${esc(s.name)}</span><span class="p-desc">${esc(s.description)}</span></div>
+            <div class="s-actions"><label class="always"><span>Sempre ativa</span><button type="button" class="switch" role="switch" aria-checked="${on.has(s.name)}" aria-label="Sempre ativa em ${esc(current!.ai.label)}: ${esc(s.name)}" data-always="${esc(s.name)}"><i></i></button></label>
+            <button type="button" class="btn-sm" data-edit="${esc(s.name)}">Editar</button><button type="button" class="btn-sm danger" data-del="${esc(s.name)}">Apagar</button></div></div>`,
+          )
+          .join("") || `<p class="p-help">Nenhuma ainda. Crie uma ou copie do Claude Code.</p>`
+      }</div></section>
+    ${
+      copy.length
+        ? `<section class="s-card"><h3>Copiar do Claude Code <span class="count">${copy.length}</span></h3><p class="p-help">Suas skills de <code>~/.claude/skills</code>. A cópia é independente: editar aqui não muda a do Claude. Skills que dependem de ferramentas do Claude (rodar comandos, abrir arquivos) não funcionam iguais num modelo local.</p>
+      <div class="s-list">${copy
+        .map(
+          (s) => `<div class="s-item" data-q="${esc((s.name + " " + s.description).toLowerCase())}"><div class="s-main"><span class="p-name">/${esc(s.name)}</span><span class="p-desc">${esc(s.description)}</span></div>
+          <div class="s-actions"><span class="s-status"></span><button type="button" class="btn-sm" data-copy="${esc(s.name)}">Copiar</button></div></div>`,
+        )
+        .join("")}</div></section>`
+        : ""
+    }`;
+  const q = body.querySelector<HTMLInputElement>("#skill-q")!;
+  q.oninput = () => body.querySelectorAll<HTMLElement>(".s-item").forEach((el) => (el.hidden = !el.dataset.q!.includes(q.value.toLowerCase().trim())));
+  body.querySelector<HTMLButtonElement>("#new-skill")!.onclick = () => {
+    editing = {
+      name: "",
+      isNew: true,
+      local: true,
+      content: "---\nname: nome-da-skill\ndescription: Para que serve, em uma frase.\n---\n\n# Nome da skill\n\nO que o modelo deve fazer, passo a passo.\n",
+    };
+    renderThread();
+  };
+  body.querySelectorAll<HTMLButtonElement>("[data-always]").forEach(
+    (b) =>
+      (b.onclick = async () => {
+        const name = b.dataset.always!;
+        const list = opts().skills.filter((n) => n !== name);
+        if (b.getAttribute("aria-checked") !== "true") list.push(name);
+        await saveOpts({ skills: list });
+        renderThread();
+      }),
+  );
+  body.querySelectorAll<HTMLButtonElement>("[data-edit]").forEach(
+    (b) =>
+      (b.onclick = async () => {
+        const name = b.dataset.edit!;
+        editing = { name, isNew: false, local: true, content: await invoke<string>("read_skill", { name, local: true }) };
+        renderThread();
+      }),
+  );
+  body.querySelectorAll<HTMLButtonElement>("[data-del]").forEach(
+    (b) =>
+      (b.onclick = async () => {
+        const name = b.dataset.del!;
+        if (!(await ask(`A skill /${name} sai do Orbia. As conversas que já usaram continuam com a cópia delas. Não dá para desfazer.`, `Apagar a skill /${name}?`, "Apagar skill"))) return;
+        try {
+          await invoke("delete_skill", { name, local: true });
+          await loadLocalSkills();
+          renderThread();
+        } catch (err) {
+          flash(String(err));
+        }
+      }),
+  );
+  body.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach(
+    (b) =>
+      (b.onclick = async () => {
+        b.disabled = true;
+        try {
+          await invoke("import_skill", { name: b.dataset.copy });
+          await loadLocalSkills();
+          renderThread();
+        } catch (err) {
+          b.disabled = false;
+          status(b.previousElementSibling, String(err), "err");
+        }
+      }),
+  );
+}
+
 function skillEditor(body: HTMLElement) {
   const e = editing!;
   body.innerHTML = `<section class="s-card editor"><h3>${e.isNew ? "Nova skill" : `Editar /${esc(e.name)}`}</h3>
@@ -1675,7 +1784,7 @@ function skillEditor(body: HTMLElement) {
       e.isNew
         ? `<label class="s-label" for="skill-name">Nome</label><input class="s-input" id="skill-name" placeholder="minha-skill" autocomplete="off" spellcheck="false">
            <p class="p-help">Letras minúsculas, números e hífen. Vira o comando /nome.</p>`
-        : `<p class="p-help"><code>~/.claude/skills/${esc(e.name)}/SKILL.md</code></p>`
+        : `<p class="p-help"><code>${e.local ? "Skills do Orbia" : "~/.claude/skills"}/${esc(e.name)}/SKILL.md</code></p>`
     }
     <textarea class="s-code" id="skill-body" rows="18" spellcheck="false" aria-label="Conteúdo da skill"></textarea>
     <div class="s-row"><button type="button" class="btn-sm" id="skill-cancel">Cancelar</button><button type="button" class="btn-sm primary" id="skill-save">Salvar</button><span class="s-status"></span></div></section>`;
@@ -1697,8 +1806,12 @@ function skillEditor(body: HTMLElement) {
     const st = (ev.currentTarget as HTMLElement).nextElementSibling;
     const name = nameIn ? nameIn.value.trim() : e.name;
     try {
-      await invoke("save_skill", { name, content: ta.value });
+      await invoke("save_skill", { name, content: ta.value, local: !!e.local });
       editing = null;
+      if (e.local) {
+        await loadLocalSkills();
+        return renderThread();
+      }
       if (claudeInfo && !claudeInfo.user_skills.some((s) => s.name === name)) claudeInfo.user_skills.push({ name, description: "" });
       renderThread();
       loadClaudeInfo();

@@ -173,19 +173,44 @@ fn save_claude_rules(content: String) -> Result<(), String> {
     settings::save_rules(&settings::home(), &content)
 }
 
-#[tauri::command]
-fn read_skill(name: String) -> Result<String, String> {
-    settings::read_skill(&settings::home(), &name)
+/// Pasta de skills: `local` = as do Orbia para IAs locais (Ollama); senão as do Claude Code.
+fn skills_root(app: &AppHandle, local: bool) -> Result<PathBuf, String> {
+    Ok(if local { data_dir(app)?.join("skills") } else { settings::claude_skills(&settings::home()) })
 }
 
 #[tauri::command]
-fn save_skill(name: String, content: String) -> Result<(), String> {
-    settings::save_skill(&settings::home(), &name, &content)
+fn read_skill(app: AppHandle, name: String, local: Option<bool>) -> Result<String, String> {
+    settings::read_skill(&skills_root(&app, local.unwrap_or(false))?, &name)
 }
 
 #[tauri::command]
-fn delete_skill(name: String) -> Result<(), String> {
-    settings::delete_skill(&settings::home(), &name)
+fn save_skill(app: AppHandle, name: String, content: String, local: Option<bool>) -> Result<(), String> {
+    settings::save_skill(&skills_root(&app, local.unwrap_or(false))?, &name, &content)
+}
+
+#[tauri::command]
+fn delete_skill(app: AppHandle, name: String, local: Option<bool>) -> Result<(), String> {
+    settings::delete_skill(&skills_root(&app, local.unwrap_or(false))?, &name)
+}
+
+#[derive(Serialize)]
+struct LocalSkills {
+    skills: Vec<settings::UserSkill>,
+    /// Skills do Claude que dá para copiar para cá.
+    claude: Vec<settings::UserSkill>,
+}
+
+#[tauri::command]
+fn local_skills(app: AppHandle) -> Result<LocalSkills, String> {
+    Ok(LocalSkills {
+        skills: settings::user_skills(&skills_root(&app, true)?),
+        claude: settings::user_skills(&skills_root(&app, false)?),
+    })
+}
+
+#[tauri::command]
+fn import_skill(app: AppHandle, name: String) -> Result<(), String> {
+    settings::import_skill(&skills_root(&app, false)?, &skills_root(&app, true)?, &name)
 }
 
 #[tauri::command]
@@ -415,12 +440,27 @@ fn send(
     conv.effort = effort.filter(|e| tools::effort_levels(&conv.ai).contains(&e.as_str()));
     conv.mode = mode.filter(|m| conv.ai.kind == "claude" && tools::MODES.contains(&m.as_str()));
     let history = conv.messages.clone();
-    let turn = Msg { role: "user".into(), text, images: names, files: attached, ..Default::default() };
+    let mut opts = read_options(&app).remove(&conv.ai.id).unwrap_or_default();
+    let mut skill = None;
+    if conv.ai.kind == "ollama" {
+        let root = skills_root(&app, true)?;
+        // Skills sempre ativas entram nas instruções de sistema.
+        for name in &opts.skills {
+            if let Ok(md) = settings::read_skill(&root, name) {
+                opts.system.push_str(&format!("\n\n# Skill “{name}”\n{}", settings::skill_body(&md)));
+            }
+        }
+        // `/nome` no começo da mensagem chama a skill só nesta mensagem.
+        let called = text.trim_start().strip_prefix('/').and_then(|r| r.split_whitespace().next()).unwrap_or("");
+        if let Ok(md) = settings::read_skill(&root, called) {
+            skill = Some(tools::SkillUse { name: called.into(), content: settings::skill_body(&md).into() });
+        }
+    }
+    let turn = Msg { role: "user".into(), text, images: names, files: attached, skill, ..Default::default() };
     conv.messages.push(turn.clone());
     conv.updated = now() as u64;
     write_conv(&app, &conv)?;
 
-    let opts = read_options(&app).remove(&conv.ai.id).unwrap_or_default();
     let running = Arc::new(Running::default());
     runs.0.lock().unwrap().insert(id.clone(), running.clone());
     std::thread::spawn(move || {
@@ -501,6 +541,8 @@ pub fn run() {
             read_skill,
             save_skill,
             delete_skill,
+            local_skills,
+            import_skill,
             plugin_toggle,
             plugin_install,
             marketplace_add,
