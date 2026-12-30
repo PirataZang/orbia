@@ -45,6 +45,8 @@ Como escrever:
 
 - **Conversa salva durante a resposta:** a sessão do Claude, o texto que já chegou e as perguntas com as respostas são gravados no meio do turno. Se o app fechar enquanto o Claude espera uma resposta, a conversa continua de onde parou, e o Claude lembra do que foi perguntado e respondido. Voltar a uma conversa que ainda está respondendo mostra a resposta ao vivo.
 - **Esforço padrão:** com o esforço em "padrão", o seletor mostra o nível configurado no Claude Code (ou no Codex) em vez de deixar tudo desmarcado.
+- **Colar imagem:** Ctrl+V com uma imagem copiada (print, imagem do navegador ou de outro app) anexa a imagem à mensagem, como nos outros chats. Antes ela só entrava em alguns casos.
+- **Rolar durante a resposta:** dá para subir e ler a conversa enquanto a resposta chega. A tela só volta a acompanhar o texto quando você rola até o fim ou manda outra mensagem.
 
 ## [1.1.0] - 2026-11-25
 

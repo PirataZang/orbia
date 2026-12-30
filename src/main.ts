@@ -677,8 +677,17 @@ function planCard(card: HTMLElement, a: Ask, repaint: () => void): HTMLElement {
   return card;
 }
 
+// A tela acompanha o fim da conversa enquanto a resposta chega, até a pessoa rolar para cima.
+let follow = true;
+let shown: Conv | null = null;
+els.scroll.addEventListener("scroll", () => {
+  follow = els.scroll.scrollHeight - els.scroll.scrollTop - els.scroll.clientHeight < 40;
+});
+
 function renderThread() {
   const t = els.thread;
+  const keep = current && current === shown && !follow ? els.scroll.scrollTop : -1;
+  shown = settingsTab ? null : current;
   t.innerHTML = "";
   t.className = "thread";
   els.composer.hidden = !current || !!settingsTab;
@@ -704,7 +713,10 @@ function renderThread() {
     current.ai.kind === "ollama" ? ` · tudo roda no seu computador${localSkills.length ? " · / mostra as skills" : ""}` : current.ai.kind === "claude" ? " · / mostra as skills" : ""
   }`;
   updateComposer();
-  els.scroll.scrollTop = els.scroll.scrollHeight;
+  if (keep < 0) {
+    follow = true;
+    els.scroll.scrollTop = els.scroll.scrollHeight;
+  } else els.scroll.scrollTop = keep;
 }
 
 function scanState(): HTMLElement {
@@ -961,6 +973,7 @@ async function send() {
   els.input.value = "";
   autosize();
   pending = [];
+  follow = true;
   renderThread();
 
   let frame = 0;
@@ -970,7 +983,7 @@ async function send() {
     const body = els.thread.querySelectorAll<HTMLElement>(".msg.assistant .body");
     const last = body[body.length - 1];
     if (last) fillBody(last, reply);
-    if (els.scroll.scrollHeight - els.scroll.scrollTop - els.scroll.clientHeight < 160) els.scroll.scrollTop = els.scroll.scrollHeight;
+    if (follow) els.scroll.scrollTop = els.scroll.scrollHeight;
   };
   const ch = new Channel<Ev>();
   ch.onmessage = (ev) => {
@@ -1035,7 +1048,7 @@ els.file.onchange = () => {
   addFiles(els.file.files ?? []);
   els.file.value = "";
 };
-// Colar imagem (print, imagem copiada de outro app) vira anexo, igual a escolher o arquivo.
+// Colar arquivo ou imagem (print, imagem copiada do navegador ou de outro app) vira anexo, como nos outros chats.
 document.addEventListener("paste", async (e) => {
   if (!current || els.composer.hidden) return;
   const dt = e.clipboardData;
@@ -1043,27 +1056,24 @@ document.addEventListener("paste", async (e) => {
     .filter((i) => i.kind === "file")
     .map((i) => i.getAsFile())
     .filter((f): f is File => !!f);
-  const hasImage = files.some((f) => f.type.startsWith("image/")) || !!dt?.types.some((t) => t.startsWith("image/") || t === "Files");
-  const hasText = !!dt?.types.includes("text/plain") && !!dt.getData("text/plain");
-  if (!files.length && !hasImage) return; // texto comum: deixa o navegador colar
-  if (!files.length && hasText) return;
-  if (files.length && files.some((f) => !f.type.startsWith("image/"))) {
+  if (files.length) {
     e.preventDefault();
     return addFiles(files);
   }
-  if (!current.ai.images) {
-    flash(`${current.ai.label} não aceita imagens`);
-    return;
-  }
-  e.preventDefault();
-  if (files.length) return addFiles(files);
+  const text = dt?.getData("text/plain") ?? "";
+  const image = !!dt?.types.some((t) => t.startsWith("image/"));
+  if (text && !image) return; // texto comum: o campo cola sozinho
   // O WebKitGTK nem sempre entrega a imagem no evento; o backend lê a área de transferência do sistema.
+  e.preventDefault();
   const data = await invoke<string | null>("clipboard_image");
   if (data) {
-    pending.push({ data, name: "imagem colada.png", size: Math.round((data.length * 3) / 4), image: true });
+    pending.push({ data, name: "imagem colada.png", size: Math.round((data.length * 3) / 4), image: !!current.ai.images });
     updateComposer();
-    els.input.focus();
-  } else if (hasImage) flash("Não consegui ler a imagem copiada");
+  } else if (text) {
+    els.input.setRangeText(text, els.input.selectionStart, els.input.selectionEnd, "end");
+    autosize();
+  } else if (image) flash("Não consegui ler a imagem copiada");
+  els.input.focus();
 });
 
 function flash(text: string) {
