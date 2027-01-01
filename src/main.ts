@@ -68,6 +68,7 @@ type OllamaInfo = { family: string; parameters: string; quantization: string; co
 type Ev =
   | { type: "delta"; text: string }
   | { type: "thinking"; text: string }
+  | { type: "model"; model: string }
   | { type: "error"; text: string }
   | { type: "ask"; request: string; input: Ask["input"]; at: number }
   | { type: "done" };
@@ -105,10 +106,82 @@ const kindIcon: Record<string, string> = {
 };
 const MODELS: { id: string | null; name: string; desc: string }[] = [
   { id: null, name: "Padrão", desc: "O modelo configurado no seu Claude Code" },
-  { id: "opus", name: "Opus", desc: "O mais capaz, para tarefas difíceis e longas" },
+  { id: "fable", name: "Fable", desc: "O mais capaz, para os trabalhos mais longos. Pode exigir créditos de uso" },
+  { id: "opus", name: "Opus", desc: "Para tarefas difíceis e código" },
   { id: "sonnet", name: "Sonnet", desc: "Equilíbrio entre qualidade e velocidade" },
   { id: "haiku", name: "Haiku", desc: "O mais rápido, para perguntas simples" },
 ];
+// Versões fixas. Os cartões acima usam sempre a versão mais nova de cada família.
+const VERSIONS = [
+  "claude-fable-5-1", "claude-fable-5",
+  "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+  "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
+  "claude-haiku-4-5",
+];
+// Modelos que o usuário adicionou pelo nome.
+let myModels: string[] = JSON.parse(localStorage.getItem("orbia.modelos") ?? "[]");
+function saveMyModels(list: string[]) {
+  myModels = list;
+  localStorage.setItem("orbia.modelos", JSON.stringify(list));
+}
+const validModel = (m: string) => m.length <= 80 && /^[a-z0-9][a-z0-9\-._:/@[\]]*$/i.test(m); // igual a `valid_model` no backend
+
+/// `claude-opus-4-8` → `Opus 4.8`.
+function modelName(id: string): string {
+  const known = MODELS.find((m) => m.id === id);
+  if (known) return known.name;
+  const m = id.match(/^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?!\d)/);
+  return m ? `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] ? `.${m[3]}` : ""}` : id;
+}
+
+/// Cartões dos modelos atuais e a lista com as outras versões e os adicionados pelo usuário.
+function modelPicker(value: string | null): string {
+  const card = MODELS.some((m) => m.id === value);
+  const extra = [...myModels, ...(value && !card && !VERSIONS.includes(value) && !myModels.includes(value) ? [value] : [])];
+  const opt = (id: string) => `<option value="${esc(id)}"${id === value ? " selected" : ""}>${esc(modelName(id))}</option>`;
+  return `<div class="models">${MODELS.map(
+    (m) => `<button type="button" class="model" data-model="${m.id ?? ""}" aria-pressed="${m.id === value}">
+      <span class="p-name">${m.name}</span><span class="p-desc">${m.id ? m.desc : esc(claudeModel ? `${m.desc}: ${claudeModel}` : m.desc)}</span></button>`,
+  ).join("")}</div>
+  <div class="s-row"><select class="s-select" data-versions aria-label="Outros modelos"><option value="" disabled${card ? " selected" : ""}>Outras versões…</option>${VERSIONS.map(opt).join("")}${
+    extra.length ? `<optgroup label="Adicionados por você">${extra.map(opt).join("")}</optgroup>` : ""
+  }<option value="+">Adicionar pelo nome…</option></select>${value && myModels.includes(value) ? `<button type="button" class="btn-sm" data-forget>Remover da lista</button>` : ""}</div>
+  <div class="s-row" data-add hidden><input class="s-input" placeholder="Ex.: claude-opus-4-5" aria-label="Nome do modelo" autocomplete="off" spellcheck="false" /><button type="button" class="btn-sm primary">Adicionar</button><span class="s-status" role="status"></span></div>`;
+}
+
+function bindModels(root: HTMLElement, value: string | null, onPick: (m: string | null) => void) {
+  root.querySelectorAll<HTMLButtonElement>("[data-model]").forEach((b) => (b.onclick = () => onPick(b.dataset.model || null)));
+  const list = root.querySelector<HTMLSelectElement>("[data-versions]");
+  const form = root.querySelector<HTMLElement>("[data-add]"); // o painel já está dentro do <form> da mensagem
+  if (!list || !form) return;
+  const input = form.querySelector("input")!;
+  list.onchange = () => {
+    form.hidden = list.value !== "+";
+    if (!form.hidden) input.focus();
+    else if (list.value) onPick(list.value);
+  };
+  const add = () => {
+    const id = input.value.trim();
+    if (!validModel(id)) {
+      form.querySelector(".s-status")!.textContent = "Use o nome do modelo, sem espaços.";
+      return;
+    }
+    if (!MODELS.some((m) => m.id === id) && !VERSIONS.includes(id) && !myModels.includes(id)) saveMyModels([...myModels, id]);
+    onPick(id);
+  };
+  form.querySelector("button")!.onclick = add;
+  input.onkeydown = (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault(); // não envia a mensagem
+    add();
+  };
+  const forget = root.querySelector<HTMLButtonElement>("[data-forget]");
+  if (forget)
+    forget.onclick = () => {
+      saveMyModels(myModels.filter((m) => m !== value));
+      onPick(null);
+    };
+}
 // Níveis de esforço que cada ferramenta aceita (igual a `effort_levels` no backend).
 function effortLevels(a: Ai | undefined): string[] {
   if (a?.kind === "claude") return ["low", "medium", "high", "xhigh", "max"];
@@ -142,7 +215,7 @@ function toolDefault(a: Ai, model?: string | null): string | null {
   const t = toolEffort[a.kind];
   if (!t) return null;
   const m = (a.kind === "claude" ? model ?? claudeModel : null) ?? "";
-  const key = m && Object.keys(t.models).find((k) => k === m || k.includes(m));
+  const key = m && Object.keys(t.models).find((k) => k === m || (!m.startsWith("claude-") && k.includes(m)));
   return (key ? t.models[key] : null) ?? t.level;
 }
 
@@ -349,7 +422,7 @@ function renderTop() {
   }
   els.title.innerHTML = current
     ? `<strong>${esc(current.ai.label)}</strong><span class="pill">${esc(KIND[current.ai.kind])} · ${
-        [current.model ? MODELS.find((m) => m.id === current!.model)?.name ?? current.model : "", current.effort ? effortLabel(current.ai, current.effort) : ""]
+        [current.model ? modelName(current.model) : "", current.effort ? effortLabel(current.ai, current.effort) : ""]
           .filter(Boolean)
           .join(" · ") || (current.ai.kind === "ollama" ? "roda no seu PC" : "usa sua conta")
       }</span>`
@@ -710,7 +783,7 @@ function renderThread() {
   }
   for (const m of current.messages) t.append(msgEl(m));
   els.kbd.textContent = `Enter envia · Shift+Enter quebra a linha${
-    current.ai.kind === "ollama" ? ` · tudo roda no seu computador${localSkills.length ? " · / mostra as skills" : ""}` : current.ai.kind === "claude" ? " · / mostra as skills" : ""
+    current.ai.kind === "ollama" ? ` · tudo roda no seu computador${localSkills.length ? " · / mostra as skills" : ""}` : current.ai.kind === "claude" ? " · / mostra os comandos e skills" : ""
   }`;
   updateComposer();
   if (keep < 0) {
@@ -958,6 +1031,7 @@ async function send() {
   }
   const text = els.input.value.trim();
   if (!text && !pending.length) return;
+  if (!pending.length && localCommand(text)) return;
   const att = pending;
   const reply: Msg = { role: "assistant", text: "", images: [], streaming: true };
   conv.messages.push(
@@ -991,6 +1065,14 @@ async function send() {
       if (ev.type === "delta") reply.text += ev.text;
       else reply.thinking = (reply.thinking ?? "") + ev.text;
       if (!frame) frame = requestAnimationFrame(paint);
+      return;
+    }
+    if (ev.type === "model") {
+      conv.model = ev.model;
+      if (current === conv) {
+        renderTop();
+        if (!els.panel.hidden) renderPanel();
+      }
       return;
     }
     if (ev.type === "ask") {
@@ -1107,9 +1189,51 @@ main.addEventListener("drop", (e) => {
 
 // ---------- menu de comandos com / ----------
 
-/// O que o "/" lista: as skills do Claude Code ou, nas IAs locais, as skills do Orbia.
+// Comandos que o Orbia mesmo atende: no Claude Code eles só funcionam dentro do terminal.
+const LOCAL_CMDS: SlashCmd[] = [
+  { name: "model", description: "Troca o modelo desta conversa. Ex.: /model opus 4.8", skill: false },
+  { name: "effort", description: "Troca o esforço desta conversa. Ex.: /effort high", skill: false },
+  { name: "clear", description: "Começa uma conversa nova com o Claude", skill: false },
+];
+
+/// Atende `/model`, `/effort` e `/clear`. Devolve false se o texto não for um deles.
+function localCommand(text: string): boolean {
+  const m = text.match(/^\/(model|effort|clear)(?:\s+(.+))?$/i);
+  if (!m || current?.ai.kind !== "claude") return false;
+  const cmd = m[1].toLowerCase();
+  const arg = (m[2] ?? "").trim().toLowerCase();
+  if (cmd === "model" && arg) {
+    const id = arg.replace(/[\s.]+/g, "-");
+    const all = [...MODELS.map((x) => x.id), ...VERSIONS, ...myModels];
+    const found = ["padrão", "padrao", "default"].includes(arg) ? null : all.find((x) => x && [arg, id, `claude-${id}`].includes(x.toLowerCase()));
+    if (found === undefined) {
+      flash(`Não conheço o modelo “${arg}”. Use /model para ver a lista`);
+      return true;
+    }
+    current.model = found;
+  } else if (cmd === "effort" && arg) {
+    if (!effortLevels(current.ai).includes(arg)) {
+      flash(`Esforços: ${effortLevels(current.ai).join(", ")}`);
+      return true;
+    }
+    current.effort = arg;
+  }
+  els.input.value = "";
+  closeSlash();
+  autosize();
+  if (cmd === "clear") pickAi(current.ai);
+  else {
+    updateComposer();
+    renderTop();
+    if (!arg) openPanel();
+    else flash(cmd === "model" ? `Modelo: ${current.model ? modelName(current.model) : "padrão"}` : `Esforço: ${arg}`);
+  }
+  return true;
+}
+
+/// O que o "/" lista: comandos e skills do Claude Code ou, nas IAs locais, as skills do Orbia.
 function slashSource(): SlashCmd[] | null {
-  if (current?.ai.kind === "claude") return slashCmds;
+  if (current?.ai.kind === "claude") return slashCmds && [...LOCAL_CMDS, ...slashCmds.filter((c) => !c.skill), ...slashCmds.filter((c) => c.skill)];
   return localSkills.map((s) => ({ ...s, skill: true }));
 }
 
@@ -1125,7 +1249,7 @@ function updateSlash() {
       const short = n.includes(":") ? n.split(":")[1] : n;
       return n.startsWith(q) || short.startsWith(q) ? 0 : n.includes(q) ? 1 : c.description.toLowerCase().includes(q) ? 2 : 3;
     };
-    slashItems = slashCmds.filter((c) => c.skill).map((c) => ({ c, r: rank(c) })).filter((x) => x.r < 3).sort((a, b) => a.r - b.r).map((x) => x.c);
+    slashItems = slashCmds.map((c) => ({ c, r: rank(c) })).filter((x) => x.r < 3).sort((a, b) => a.r - b.r).map((x) => x.c);
     if (!slashItems.length) return closeSlash();
     slashActive = Math.min(slashActive, slashItems.length - 1);
   }
@@ -1138,7 +1262,7 @@ function updateSlash() {
             <span class="slash-desc">${esc(c.description)}</span></div>`;
         })
         .join("")
-    : `<div class="slash-loading">Carregando as skills do Claude Code…</div>`;
+    : `<div class="slash-loading">Carregando os comandos e skills do Claude Code…</div>`;
   els.slash.hidden = false;
   els.input.setAttribute("aria-expanded", "true");
   els.input.setAttribute("aria-activedescendant", slashCmds ? `slash-${slashActive}` : "");
@@ -1402,10 +1526,7 @@ function tabGeral(body: HTMLElement) {
     ${
       a?.kind === "claude"
         ? `<section class="s-card"><h3>Modelo padrão</h3><p class="p-help">Usado nas conversas novas com o Claude. Em cada conversa dá para trocar pelo botão ⌘ ao lado do clipe.</p>
-        <div class="models">${MODELS.map(
-          (m) => `<button type="button" class="model" data-model="${m.id ?? ""}" aria-pressed="${m.id === o.model}">
-            <span class="p-name">${m.name}</span><span class="p-desc">${m.id ? m.desc : esc(claudeModel ? `${m.desc}: ${claudeModel}` : m.desc)}</span></button>`,
-        ).join("")}</div></section>
+        ${modelPicker(o.model)}</section>
       <section class="s-card"><h3>Esforço padrão</h3><p class="p-help">Quanto o Claude pensa antes de responder, nas conversas novas. Em cada conversa dá para trocar pelo botão ⌘.</p>
         <div id="def-effort">${effortPicker(a, o.effort, o.model)}</div></section>
       <section class="s-card"><h3>Modo padrão</h3><p class="p-help">Usado nas conversas novas com o Claude. Na conversa, o botão de modo ao lado do ⌘ (ou Shift+Tab) troca.</p>
@@ -1428,14 +1549,11 @@ function tabGeral(body: HTMLElement) {
         : ""
     }`;
   body.querySelectorAll<HTMLButtonElement>(".theme-card").forEach((b) => (b.onclick = () => setTheme(b.dataset.t!)));
-  body.querySelectorAll<HTMLButtonElement>(".model:not(.mode-card)").forEach(
-    (b) =>
-      (b.onclick = async () => {
-        await saveOpts({ model: b.dataset.model || null });
-        if (current && !current.id) current.model = options[current.ai.id].model;
-        renderAll();
-      }),
-  );
+  bindModels(body, o.model, async (model) => {
+    await saveOpts({ model });
+    if (current && !current.id) current.model = options[current.ai.id].model;
+    renderAll();
+  });
   body.querySelectorAll<HTMLButtonElement>("#def-mode .mode-card").forEach(
     (b) =>
       (b.onclick = async () => {
@@ -2002,10 +2120,7 @@ function renderPanel() {
     ${
       claude
         ? `<section><h3>Modelo</h3><p class="p-help">Vale para as próximas mensagens desta conversa.</p>
-      <div class="models">${MODELS.map(
-        (m) => `<button type="button" class="model" data-model="${m.id ?? ""}" aria-pressed="${m.id === (current!.model ?? null)}">
-          <span class="p-name">${m.name}</span><span class="p-desc">${m.id ? m.desc : esc(claudeModel ? `${m.desc}: ${claudeModel}` : m.desc)}</span></button>`,
-      ).join("")}</div></section>`
+      ${modelPicker(current.model ?? null)}</section>`
         : ""
     }
     ${claude ? `<section><h3>Modo</h3><p class="p-help">Quanto o Claude pode fazer sem perguntar. Shift+Tab na caixa de mensagem troca.</p><div class="modes">${modeCards(current.mode)}</div></section>` : ""}
@@ -2019,14 +2134,11 @@ function renderPanel() {
         <button type="button" class="btn-sm" data-open="mcps">Gerenciar MCPs</button></div></section>`
         : ""
     }`;
-  els.panel.querySelectorAll<HTMLButtonElement>(".model:not(.mode-card)").forEach(
-    (b) =>
-      (b.onclick = () => {
-        current!.model = b.dataset.model || null;
-        renderTop();
-        renderPanel();
-      }),
-  );
+  bindModels(els.panel, current.model ?? null, (m) => {
+    current!.model = m;
+    renderTop();
+    renderPanel();
+  });
   els.panel.querySelectorAll<HTMLButtonElement>(".mode-card").forEach((b) => (b.onclick = () => setMode(b.dataset.mode!)));
   bindEffort(els.panel, (e) => {
     current!.effort = e;
@@ -2100,6 +2212,8 @@ els.input.addEventListener("keydown", (e) => {
     }
     if ((e.key === "Enter" || e.key === "Tab") && n && !e.shiftKey) {
       e.preventDefault();
+      // Comando do Orbia já digitado inteiro: roda direto, como no terminal.
+      if (e.key === "Enter" && !current?.busy && LOCAL_CMDS.some((c) => els.input.value === `/${c.name}`)) return void send();
       return pickSlash(slashActive);
     }
     if (e.key === "Escape") {

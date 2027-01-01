@@ -30,7 +30,7 @@ Ao abrir, e toda vez que você clica no botão de procurar de novo, o Orbia proc
 | **Gemini CLI** | o comando `gemini`, já logado | Gemini | sim |
 | **Codex** | o comando `codex`, já logado | Codex | sim |
 
-Se o Ollama estiver instalado mas parado, o Orbia inicia o `ollama serve` em segundo plano. Com o Claude, digitar `/` abre a lista das suas skills e comandos, com a descrição de cada um, igual no terminal. Quando o Claude faz uma pergunta no meio da resposta, as opções aparecem num cartão para clicar. Os CLIs instalados pelo npm, pelo nvm ou pelo bun aparecem mesmo quando o app é aberto pelo menu, que não lê o PATH do seu `.bashrc`.
+Se o Ollama estiver instalado mas parado, o Orbia inicia o `ollama serve` em segundo plano. Com o Claude, digitar `/` abre a lista dos comandos e das suas skills, com a descrição de cada um. `/model opus 4.8` troca o modelo da conversa, `/effort high` troca o esforço e `/clear` começa uma conversa nova. Quando o Claude faz uma pergunta no meio da resposta, as opções aparecem num cartão para clicar. Os CLIs instalados pelo npm, pelo nvm ou pelo bun aparecem mesmo quando o app é aberto pelo menu, que não lê o PATH do seu `.bashrc`.
 
 <table>
   <tr>
@@ -59,7 +59,7 @@ Roxo é o padrão. Azul segue a mesma estrutura puxada para o azul, Branco é pa
 
 A engrenagem abre as configurações da IA da conversa atual; ao trocar de IA na barra lateral, a tela troca junto.
 
-- **Claude:** modelo e esforço padrão (de low a max), uma instrução extra só para as conversas no Orbia, suas skills (criar, editar, apagar), plugins (instalar, ativar e desativar), MCPs (ver o status, adicionar e remover) e as regras do `~/.claude/CLAUDE.md`. As mudanças valem também no terminal. Antes de salvar um arquivo, o Orbia guarda uma cópia `.bak`.
+- **Claude:** modelo padrão (Fable, Opus, Sonnet, Haiku, versões anteriores como o Opus 4.8 ou outro que você adicionar pelo nome), esforço padrão (de low a max), uma instrução extra só para as conversas no Orbia, suas skills (criar, editar, apagar), plugins (instalar, ativar e desativar), MCPs (ver o status, adicionar e remover) e as regras do `~/.claude/CLAUDE.md`. As mudanças valem também no terminal. Antes de salvar um arquivo, o Orbia guarda uma cópia `.bak`.
 - **Ollama:** detalhes de cada modelo, pensar antes de responder (`think` ligado ou desligado; níveis no gpt-oss), instrução de sistema, temperatura, tamanho do contexto e opções avançadas (tamanho máximo da resposta, tempo na memória, semente, top-k, top-p, min-p, penalidade de repetição, resposta em JSON). Ficam guardados no Orbia. Com o pensar ligado, o raciocínio do modelo aparece recolhido acima da resposta.
 - **Skills no Ollama:** o Ollama não tem skills próprias, então o Orbia guarda as dele, no mesmo formato `SKILL.md` do Claude. Crie na aba Skills ou copie as suas de `~/.claude/skills`. Na conversa, `/nome` no começo da mensagem aplica a skill; ligada em "Sempre ativa", ela vai nas instruções de todas as conversas com aquele modelo.
 - **Codex:** esforço padrão.
@@ -74,7 +74,7 @@ Com o Claude, o botão de modo ao lado do ⌘ escolhe quanto ele pode fazer sem 
 | Auto | ciano | Um verificador do Claude aprova sozinho as ações seguras. |
 | Pass | vermelho | Faz tudo sem pedir permissão, inclusive rodar comandos no seu PC. Pede confirmação antes de ligar. |
 
-Durante a conversa, o botão ⌘ ao lado do clipe troca o modelo e o esforço daquela conversa e roda comandos como `/compact` e `/context` com um clique. Com o Claude, o rodapé da barra lateral mostra quanto do plano já foi usado na sessão e na semana, e quanto falta para zerar.
+Durante a conversa, o botão ⌘ ao lado do clipe troca o modelo e o esforço daquela conversa e roda comandos como `/compact` e `/context` com um clique. Quando os filtros de um modelo do Claude recusam uma mensagem, o que é comum em perguntas de segurança, o Claude Code repete o pedido no modelo reserva (o Opus 5.6 passa para o Opus 4.8) e a conversa continua nele. Isso vale no Orbia mesmo que o seu Claude Code esteja configurado para perguntar antes. Com o Claude, o rodapé da barra lateral mostra quanto do plano já foi usado na sessão e na semana, e quanto falta para zerar.
 
 ## Baixar e abrir
 

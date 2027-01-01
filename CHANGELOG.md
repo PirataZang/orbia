@@ -35,6 +35,8 @@ Como escrever:
 
 ### Added
 
+- **Mais modelos do Claude:** o Fable entrou nos cartões de modelo, e uma lista traz as versões anteriores do Fable, Opus, Sonnet e Haiku. Dá para adicionar outro modelo pelo nome e remover depois. Vale no painel ⌘ e no modelo padrão das configurações.
+- **Comandos no menu `/`:** além das skills, o menu lista os comandos do Claude Code e três do Orbia: `/model` e `/effort` trocam o modelo e o esforço da conversa (`/model opus 4.8`, `/effort high`), e `/clear` começa uma conversa nova.
 - **Perguntas do Claude na conversa:** quando o Claude pergunta algo no meio da resposta, as opções aparecem num cartão para clicar, com campo para outra resposta e botão para pular. Com várias, elas aparecem uma por vez, em passos (1 de 4), e escolher a opção já leva à próxima. A pergunta e a resposta ficam salvas na conversa.
 - **Qualquer arquivo no clipe:** PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx, .xls), LibreOffice (.odt, .ods), texto, código e outros arquivos, também arrastando para a janela. O Orbia extrai o texto e manda junto da mensagem, então até o Ollama lê o conteúdo. Nas IAs de terminal o arquivo original também fica na pasta da conversa. Limite de 25 MB por arquivo.
 - **Modos do Claude:** Executar (azul), Planejar (amarelo), Auto (ciano) e Pass (vermelho), no botão ao lado do ⌘, no painel ⌘ e com Shift+Tab, como no terminal. A caixa de mensagem fica com a cor do modo. No Planejar, o plano aparece num cartão para executar ou pedir ajuste; ao executar, o Claude passa para o Executar. O Pass pede confirmação antes de ligar. As configurações do Claude têm o modo padrão das conversas novas.
@@ -43,6 +45,7 @@ Como escrever:
 
 ### Fixed
 
+- **Perguntas de segurança no Claude:** quando os filtros do modelo recusam a mensagem, a resposta vem do modelo reserva (do Opus 5.6 para o Opus 4.8, por exemplo) em vez de um erro. Um aviso na resposta mostra a troca, e a conversa continua no modelo novo. Antes, quem tinha o Claude Code configurado para perguntar antes de trocar recebia só o erro.
 - **Conversa salva durante a resposta:** a sessão do Claude, o texto que já chegou e as perguntas com as respostas são gravados no meio do turno. Se o app fechar enquanto o Claude espera uma resposta, a conversa continua de onde parou, e o Claude lembra do que foi perguntado e respondido. Voltar a uma conversa que ainda está respondendo mostra a resposta ao vivo.
 - **Esforço padrão:** com o esforço em "padrão", o seletor mostra o nível configurado no Claude Code (ou no Codex) em vez de deixar tudo desmarcado.
 - **Colar imagem:** Ctrl+V com uma imagem copiada (print, imagem do navegador ou de outro app) anexa a imagem à mensagem, como nos outros chats. Antes ela só entrava em alguns casos.

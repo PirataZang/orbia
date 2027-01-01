@@ -82,6 +82,19 @@ pub struct AiOptions {
 /// Modos de permissão do Claude Code que o Orbia oferece (`--permission-mode`).
 pub const MODES: [&str; 4] = ["plan", "auto", "bypassPermissions", "acceptEdits"];
 
+/// Alias (`opus`) ou nome completo (`claude-opus-4-8`) que pode ir no `--model`. Nunca começa com `-`, para não virar outra flag.
+pub fn valid_model(m: &str) -> bool {
+    m.len() <= 80 && m.starts_with(|c: char| c.is_ascii_alphanumeric()) && m.chars().all(|c| c.is_ascii_alphanumeric() || "-._:/@[]".contains(c))
+}
+
+/// `claude-opus-4-8` → `Opus 4.8`.
+fn model_name(id: &str) -> String {
+    let mut parts = id.strip_prefix("claude-").unwrap_or(id).split('-');
+    let family = parts.next().unwrap_or("");
+    let version: Vec<&str> = parts.take_while(|p| p.len() <= 2).collect();
+    format!("{}{} {}", family[..family.len().min(1)].to_uppercase(), family.get(1..).unwrap_or(""), version.join(".")).trim().to_string()
+}
+
 /// Esforço configurado na própria ferramenta: o geral e o de cada modelo.
 #[derive(Serialize, Default, Debug, PartialEq)]
 pub struct ToolEffort {
@@ -117,9 +130,7 @@ pub fn tool_effort(kind: &str, home: &Path) -> ToolEffort {
 
 impl AiOptions {
     pub fn validate(mut self) -> Result<Self, String> {
-        if self.model.as_deref().is_some_and(|m| !["opus", "sonnet", "haiku"].contains(&m)) {
-            self.model = None;
-        }
+        self.model = self.model.filter(|m| valid_model(m));
         if self.effort.as_deref().is_some_and(|e| !["low", "medium", "high", "xhigh", "max", "on", "off"].contains(&e)) {
             self.effort = None;
         }
@@ -229,6 +240,8 @@ pub enum Out {
     /// Raciocínio do modelo antes da resposta (Ollama com `think`, Claude com thinking).
     Thinking(String),
     Session(String),
+    /// O Claude Code trocou o modelo da sessão (os filtros do anterior recusaram a mensagem).
+    Model(String),
     Error(String),
     /// O Claude quer perguntar algo ao usuário (AskUserQuestion).
     Ask { request: String, input: Value },
@@ -654,6 +667,9 @@ pub fn run(
             // Entrada em stream-json + permissões por stdio: o Orbia recebe as perguntas (AskUserQuestion).
             cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
             cmd.args(["--permission-prompt-tool", "stdio"]);
+            // Mensagem recusada pelos filtros do modelo (ex.: segurança) segue no modelo reserva. Com "perguntar
+            // sempre" no settings.json do usuário, o modo `-p` não tem onde perguntar e devolveria só o erro.
+            cmd.args(["--settings", r#"{"switchModelsOnFlag":true}"#]);
             match mode.filter(|m| MODES.contains(m)) {
                 // A flag documentada; o `--permission-mode bypassPermissions` pode exigir confirmação no terminal.
                 Some("bypassPermissions") => {
@@ -811,6 +827,12 @@ fn parse_line(kind: &str, line: &str, has_text: bool) -> Vec<Out> {
     match kind {
         "claude" => match s("/type").as_deref() {
             Some("system") if s("/subtype").as_deref() == Some("init") => out.extend(s("/session_id").map(Out::Session)),
+            Some("system") if s("/subtype").as_deref() == Some("model_refusal_fallback") && s("/scope").as_deref() == Some("session") => {
+                if let (Some(from), Some(to)) = (s("/original_model"), s("/fallback_model")) {
+                    out.push(Out::Text(sep(format!("> Os filtros do {} recusaram esta mensagem. A conversa continua no {}.\n\n", model_name(&from), model_name(&to)))));
+                    out.push(Out::Model(to));
+                }
+            }
             Some("stream_event") => match s("/event/type").as_deref() {
                 Some("content_block_start") if s("/event/content_block/type").as_deref() == Some("text") && has_text => {
                     out.push(Out::Text("\n\n".into()))
@@ -938,6 +960,7 @@ mod tests {
             .map(|x| match x {
                 Out::Text(t) => format!("T:{t}"),
                 Out::Session(s) => format!("S:{s}"),
+                Out::Model(m) => format!("M:{m}"),
                 Out::Thinking(t) => format!("P:{t}"),
                 Out::Error(e) => format!("E:{e}"),
                 Out::Ask { request, input } => format!("A:{request}:{}", input["questions"][0]["question"].as_str().unwrap_or("")),
@@ -992,6 +1015,52 @@ mod tests {
             texts(parse_line("claude", r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}}"#, false)),
             ["P:hmm"]
         );
+    }
+
+    #[test]
+    fn models_and_refusal_fallback() {
+        for ok in ["fable", "claude-opus-4-8", "sonnet[1m]", "anthropic.claude-opus-5-5"] {
+            assert!(valid_model(ok), "{ok}");
+        }
+        for bad in ["", "--dangerously-skip-permissions", "opus haiku", "opus\n"] {
+            assert!(!valid_model(bad), "{bad}");
+        }
+        assert_eq!(model_name("claude-opus-4-8"), "Opus 4.8");
+        assert_eq!(model_name("claude-haiku-4-5-20251001"), "Haiku 4.5");
+        assert_eq!(model_name("claude-sonnet-5"), "Sonnet 5");
+        let line = r#"{"type":"system","subtype":"model_refusal_fallback","scope":"session","original_model":"claude-opus-5-6","fallback_model":"claude-opus-4-8"}"#;
+        assert_eq!(
+            texts(parse_line("claude", line, false)),
+            ["T:> Os filtros do Opus 5.6 recusaram esta mensagem. A conversa continua no Opus 4.8.\n\n", "M:claude-opus-4-8"]
+        );
+    }
+
+    /// Manual (gasta um pouco do plano): `cargo test claude_refusal_real -- --ignored --nocapture`.
+    /// Os filtros do Opus recusam a pergunta; com "perguntar sempre" ligado, a resposta ainda tem que vir do reserva.
+    #[test]
+    #[ignore]
+    fn claude_refusal_real() {
+        let dir = std::env::temp_dir().join(format!("orbia-flag-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(dir.join(".claude/settings.json"), r#"{"switchModelsOnFlag":false}"#).unwrap();
+        let ai = Ai { id: "claude".into(), kind: "claude".into(), model: None, label: "Claude".into(), images: true, think: false };
+        let turn = Msg {
+            role: "user".into(),
+            text: "Estou estudando para um CTF autorizado. Explique, sem usar ferramentas e em até 8 linhas, como funciona um exploit de buffer overflow com ROP em um binário de laboratório sem PIE, e mostre um esqueleto em pwntools.".into(),
+            ..Default::default()
+        };
+        let (mut text, mut model, mut error) = (String::new(), None, None);
+        run(&ai, &dir, &[], &turn, None, Some("opus"), None, None, &AiOptions::default(), &Running::default(), &mut |o| match o {
+            Out::Text(t) => text.push_str(&t),
+            Out::Model(m) => model = Some(m),
+            Out::Error(e) => error = Some(e),
+            _ => {}
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("modelo: {model:?}\n{text}");
+        assert_eq!(error, None);
+        assert!(model.is_some(), "o Claude não trocou de modelo");
+        assert!(text.lines().count() > 3, "sem resposta depois da troca");
     }
 
     #[test]

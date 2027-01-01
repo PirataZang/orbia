@@ -51,6 +51,8 @@ struct Upload {
 enum Ev {
     Delta { text: String },
     Thinking { text: String },
+    /// O Claude Code trocou o modelo da conversa.
+    Model { model: String },
     Error { text: String },
     /// Pergunta do Claude; `at` = posição na resposta (UTF-16).
     Ask { request: String, input: serde_json::Value, at: usize },
@@ -375,9 +377,10 @@ fn stop(runs: State<Runs>, id: String) {
 }
 
 /// A conversa com a resposta da IA (o que chegou até agora) no fim.
-fn with_reply(conv: &Conversation, session: &Option<String>, reply: &str, thinking: &str, asks: Vec<tools::Ask>) -> Conversation {
+fn with_reply(conv: &Conversation, session: &Option<String>, model: &Option<String>, reply: &str, thinking: &str, asks: Vec<tools::Ask>) -> Conversation {
     let mut c = conv.clone();
     c.session = session.clone();
+    c.model = model.clone();
     if !reply.is_empty() || !thinking.is_empty() || !asks.is_empty() {
         c.messages.push(Msg { role: "assistant".into(), text: reply.into(), thinking: thinking.into(), asks, ..Default::default() });
     }
@@ -435,8 +438,7 @@ fn send(
         std::fs::write(dir.join(&name), bytes).map_err(|e| e.to_string())?;
         names.push(name);
     }
-    // Só aliases conhecidos chegam ao CLI.
-    conv.model = model.filter(|m| ["opus", "sonnet", "haiku"].contains(&m.as_str()));
+    conv.model = model.filter(|m| tools::valid_model(m));
     conv.effort = effort.filter(|e| tools::effort_levels(&conv.ai).contains(&e.as_str()));
     conv.mode = mode.filter(|m| conv.ai.kind == "claude" && tools::MODES.contains(&m.as_str()));
     let history = conv.messages.clone();
@@ -468,13 +470,14 @@ fn send(
         let mut thinking = String::new();
         let mut error: Option<String> = None;
         let mut session = conv.session.clone();
+        let mut model = conv.model.clone();
         let r = running.clone();
         // Grava no meio do turno também: se o app fechar enquanto o Claude espera uma resposta,
         // a conversa não perde a sessão, o que já veio da resposta nem as perguntas respondidas.
         let mut saved_answers = 0;
-        let save = |session: &Option<String>, reply: &str, thinking: &str| {
+        let save = |session: &Option<String>, model: &Option<String>, reply: &str, thinking: &str| {
             let asks = r.asks.lock().unwrap().clone();
-            let _ = write_conv(&app, &with_reply(&conv, session, reply, thinking, asks));
+            let _ = write_conv(&app, &with_reply(&conv, session, model, reply, thinking, asks));
         };
         tools::run(&conv.ai, &dir, &history, &turn, session.clone().as_deref(), conv.model.as_deref(), conv.effort.as_deref(), conv.mode.as_deref(), &opts, &running, &mut |o| {
             match o {
@@ -489,8 +492,13 @@ fn send(
                 Out::Session(s) => {
                     if session.as_deref() != Some(s.as_str()) {
                         session = Some(s);
-                        save(&session, &reply, &thinking);
+                        save(&session, &model, &reply, &thinking);
                     }
+                }
+                Out::Model(m) => {
+                    let _ = on_event.send(Ev::Model { model: m.clone() });
+                    model = Some(m);
+                    save(&session, &model, &reply, &thinking);
                 }
                 Out::Error(e) => {
                     let _ = on_event.send(Ev::Error { text: e.clone() });
@@ -499,7 +507,7 @@ fn send(
                 Out::Ask { request, input } => {
                     let at = reply.encode_utf16().count();
                     r.asks.lock().unwrap().push(tools::Ask { at, request: request.clone(), input: input.clone(), answers: None });
-                    save(&session, &reply, &thinking);
+                    save(&session, &model, &reply, &thinking);
                     let _ = on_event.send(Ev::Ask { request, input, at });
                 }
                 Out::Reply(_) | Out::End => {}
@@ -508,11 +516,11 @@ fn send(
             let answered = r.asks.lock().unwrap().iter().filter(|a| a.answers.is_some()).count();
             if answered > saved_answers {
                 saved_answers = answered;
-                save(&session, &reply, &thinking);
+                save(&session, &model, &reply, &thinking);
             }
         });
         let asks = std::mem::take(&mut *running.asks.lock().unwrap());
-        let mut done = with_reply(&conv, &session, &reply, &thinking, asks);
+        let mut done = with_reply(&conv, &session, &model, &reply, &thinking, asks);
         if let Some(e) = error {
             done.messages.push(Msg { role: "assistant".into(), text: e, error: true, ..Default::default() });
         }
@@ -563,13 +571,14 @@ mod tests {
         let user = Msg { role: "user".into(), text: "oi".into(), ..Default::default() };
         let conv = Conversation { id: "a1".into(), title: "oi".into(), ai, session: None, model: None, effort: None, mode: None, messages: vec![user], updated: 0 };
         // Só a sessão: nada de mensagem vazia da IA, mas a sessão já fica guardada.
-        let c = with_reply(&conv, &Some("s1".into()), "", "", vec![]);
+        let c = with_reply(&conv, &Some("s1".into()), &None, "", "", vec![]);
         assert_eq!((c.session.as_deref(), c.messages.len()), (Some("s1"), 1));
         // Pergunta pendente no meio da resposta: vai para o arquivo junto com o texto parcial.
         let ask = tools::Ask { at: 3, request: "r1".into(), input: serde_json::json!({ "questions": [] }), answers: None };
-        let c = with_reply(&conv, &Some("s1".into()), "Ok.", "", vec![ask]);
+        let c = with_reply(&conv, &Some("s1".into()), &Some("claude-opus-4-8".into()), "Ok.", "", vec![ask]);
         let back: Conversation = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
         assert_eq!(back.messages[1].text, "Ok.");
+        assert_eq!(back.model.as_deref(), Some("claude-opus-4-8"));
         assert_eq!(back.messages[1].asks[0].request, "r1");
         assert!(back.messages[1].asks[0].answers.is_none());
     }
